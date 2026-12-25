@@ -1,0 +1,21 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compile
+        run: python3 -m py_compile llama-manager
+      - name: Run isolated GPU and service tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Test CLI help and dry run
+        run: |
+          python3 ./llama-manager --help
+          python3 ./llama-manager --install --dry-run --json
