@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 UNIT = "llama-linux-manager.service"
 HOME = Path.home()
 ROOT = HOME / ".local" / "share" / "llama-linux-manager"
@@ -459,14 +459,37 @@ def confirm(prompt):
 
 def model_listing():
     index=installed_index()
-    records=[]
-    for name,identifier in PRESETS.items():
-        records.append(dict(name=name,id=identifier,downloaded=identifier in index))
-    for identifier,info in index.items():
-        if identifier not in PRESETS.values():
-            records.append(dict(name="Custom",id=identifier,downloaded=True))
-    return records
+    names={identifier:name for name,identifier in PRESETS.items()}
+    identifiers=list(names)+[identifier for identifier in index if identifier not in names]
+    records=[]; unique={}
+    for identifier in identifiers:
+        item=dict(name=names.get(identifier,"Custom"),id=identifier,
+                  downloaded=False,bytes=0,sha256=None)
+        if identifier in index:
+            try:
+                safe_model_id(identifier)
+                path=model_path(identifier,index)
+                sha=index[identifier]["sha256"]
+                # The model was SHA-256 verified when downloaded. Listing validates
+                # file/header/recorded size, but does not rehash large model weights.
+                size=path.stat().st_size
+                if size!=index[identifier]["size"]: die("Model size mismatch.")
+                item.update(downloaded=True,bytes=size,sha256=sha)
+                unique[sha]=size
+            except (Error,OSError,ValueError,KeyError):
+                message("Managed model missing or incomplete: "+identifier)
+        records.append(item)
+    return dict(models=records,unique_model_bytes=sum(unique.values()))
 
+
+def print_model_listing(result):
+    for item in result["models"]:
+        if item["downloaded"]:
+            print(f"[installed] {item['name']}: {item['id']} | {item['bytes']/1024**2:.2f} MiB ({item['bytes']:,} bytes)")
+        else:
+            print(f"[available] {item['name']}: {item['id']}")
+    total=result["unique_model_bytes"]
+    print(f"Total unique managed model storage: {total/1024**2:.2f} MiB ({total:,} bytes)")
 
 def remove_model(identifier):
     identifier=safe_model_id(identifier)
@@ -532,7 +555,7 @@ def comparable_record(old,record):
                and old["timings"][k]>0 for k in ("prompt_per_second","predicted_per_second"))
 
 
-def test_model(prompt_n,gen_n,compare=True):
+def test_model(prompt_n,gen_n):
     cfg=settings()
     check_owned(cfg)
     if not loaded() or not api_health(cfg): die("Service not ready. Run --start.")
@@ -563,18 +586,17 @@ def test_model(prompt_n,gen_n,compare=True):
     if HISTORY.is_symlink(): die("Refusing symbolic-link benchmark history.")
     if HISTORY.exists() and HISTORY.stat().st_size>10*1024**2: die("Benchmark history too large; archive it first.")
     prior=None
-    if compare and HISTORY.exists():
+    if HISTORY.exists():
         for line in reversed(HISTORY.read_text().splitlines()):
             try: old=json.loads(line)
             except ValueError: continue
             if comparable_record(old,record): prior=old; break
     with HISTORY.open("a") as h: h.write(json.dumps(record,allow_nan=False)+"\n")
-    if compare:
-        record["comparison"]=None
-        if prior:
-            record["comparison"]={"previous_timestamp":prior["timestamp"],"previous_build":prior.get("build")}
-            for key in ("prompt_per_second","predicted_per_second"):
-                record["comparison"][key+"_percent"]=(t[key]/prior["timings"][key]-1)*100
+    record["comparison"]=None
+    if prior:
+        record["comparison"]={"previous_timestamp":prior["timestamp"],"previous_build":prior.get("build")}
+        for key in ("prompt_per_second","predicted_per_second"):
+            record["comparison"][key+"_percent"]=(t[key]/prior["timings"][key]-1)*100
     return record
 
 def out(value,args):
@@ -890,7 +912,7 @@ def server_args(cfg,verify_files=True):
         if verify_files:
             h=run(binary(cfg),"--help",env=binary_env(cfg))
             if "--sleep-idle-seconds" not in h.stdout+h.stderr:
-                die("This build lacks idle sleep; choose --idle-timeout -1.")
+                die("This build lacks idle sleep; choose --set-params idle_seconds=-1.")
         flags += ["--sleep-idle-seconds",str(cfg["idle_seconds"])]
     return flags
 
@@ -1055,40 +1077,76 @@ def uninstall():
     message("Managed installation removed.")
 
 
-def parser():
-    p=argparse.ArgumentParser(prog="llama-manager",description="Manage local llama.cpp on x86_64 Linux.")
-    g=p.add_mutually_exclusive_group(required=True)
-    for n,h in {"install":"Install selected backend, model and systemd user service",
-               "set-model":"Select/switch a model","download-model":"Download verified GGUF",
-               "remove-model":"Remove inactive managed model with confirmation",
-               "set-backend":"Select an exact CUDA runtime or Vulkan; no argument opens menu"}.items():
-        g.add_argument("--"+n,nargs="?",const="",help=h)
-    for n,h in {
-        "uninstall":"Remove managed installation with confirmation","check":"Check matching upstream build",
-        "update":"Verify and stage new matching build; rollback on failure","test":"Benchmark actual server",
-        "status":"Model, backend, service and health","list-model":"List preset and downloaded models",
-        "list-backends":"Detect NVIDIA GPUs and show compatible available CUDA/Vulkan packages",
-        "list-devices":"Probe selected backend's actual devices","start":"Start runtime only (keep autostart setting)","stop":"Stop runtime only (keep autostart setting)",
-        "restart":"Restart idle service","logs":"Show systemd journal","doctor":"Diagnose GPU, driver and service",
-        "config":"Print validated full configuration","get-params":"Print inference parameters and service tuning options",
-        "reset-params":"Restore inference defaults; preserve model/backend, port and idle settings","rollback":"Restore previous config/build",
-        "enable":"Enable login autostart only","disable":"Disable login autostart only","version":"Print manager version",
-        "disk-usage":"Show model storage","self-update":"Confirm and install verified manager source from pinned upstream main commit"}.items():
-        g.add_argument("--"+n,*({"list-model":["--list-models"],"update":["--apply"]}.get(n,[])),action="store_true",help=h)
-    g.add_argument("--set-context",type=int)
-    g.add_argument("--set-params",nargs="+",metavar="KEY=VALUE")
-    g.add_argument("--set-profile",choices=PROFILES)
-    g.add_argument("--idle-timeout",type=int)
-    g.add_argument("--export-config",type=Path)
-    g.add_argument("--import-config",type=Path)
-    p.add_argument("--backend",help="Install: vulkan or exact cuda-X.Y")
-    p.add_argument("--gpu",type=int,help="NVIDIA GPU index from --list-backends")
-    p.add_argument("--device",help="Vulkan device ID from actual backend probe")
-    p.add_argument("--compare",action="store_true",help="Compatibility flag: --test compares automatically")
-    p.add_argument("--prompt",type=int,default=1024); p.add_argument("--generate",type=int,default=64)
-    p.add_argument("--json",action="store_true"); p.add_argument("--dry-run",action="store_true")
-    return p
+class CommandParser(argparse.ArgumentParser):
+    """Display grouped help while enforcing exactly one operation."""
+    def parse_args(self,args=None,namespace=None):
+        ns=super().parse_args(args,namespace)
+        selected=[name for name,default in self.operations
+                  if getattr(ns,name)!=default]
+        if len(selected)!=1:
+            self.error("choose exactly one operation from the command groups (see --help)")
+        return ns
 
+
+def parser():
+    p=CommandParser(prog="llama-manager",description="Manage local llama.cpp on x86_64 Linux.",
+                    usage="%(prog)s COMMAND [OPTIONS]",allow_abbrev=False,add_help=False)
+    p.operations=[]
+    def operation(group,name,help,**kwargs):
+        if not kwargs: kwargs={"action":"store_true"}
+        action=group.add_argument("--"+name,help=help,**kwargs)
+        p.operations.append((action.dest,action.default))
+
+    installation=p.add_argument_group("Installation")
+    operation(installation,"install","Install selected backend, model and systemd user service",nargs="?",const="",metavar="MODEL")
+    operation(installation,"uninstall","Remove managed installation with confirmation")
+    operation(installation,"list-backends","Detect NVIDIA GPUs and list available CUDA/Vulkan candidates")
+    operation(installation,"set-backend","Switch exact CUDA runtime or Vulkan; no argument opens menu",nargs="?",const="",metavar="BACKEND")
+    operation(installation,"list-devices","Probe the selected backend's actual devices")
+
+    service=p.add_argument_group("Service")
+    for name,help in (
+        ("start","Start runtime only"),("stop","Stop runtime only"),
+        ("restart","Restart idle service; preserve autostart"),
+        ("enable","Enable login autostart only"),("disable","Disable login autostart only"),
+        ("status","Show model, backend, service state and health")):
+        operation(service,name,help)
+
+    models=p.add_argument_group("Models")
+    operation(models,"list-model","List presets, downloaded models, sizes and total unique storage")
+    operation(models,"set-model","Select/switch a model",nargs="?",const="",metavar="MODEL")
+    operation(models,"download-model","Download verified GGUF",nargs="?",const="",metavar="MODEL")
+    operation(models,"remove-model","Remove inactive managed model with confirmation",nargs="?",const="",metavar="MODEL")
+
+    parameters=p.add_argument_group("Parameters and configuration")
+    operation(parameters,"config","Print validated full configuration")
+    operation(parameters,"get-params","Print inference parameters and service tuning options")
+    operation(parameters,"set-params","Change validated parameters, including context or idle_seconds",nargs="+",metavar="KEY=VALUE")
+    operation(parameters,"reset-params","Restore inference defaults; preserve model/backend, port and idle settings")
+    operation(parameters,"set-profile","Apply a context/batch starting profile",choices=PROFILES)
+    operation(parameters,"export-config","Export validated configuration",type=Path,metavar="FILE")
+    operation(parameters,"import-config","Import validated configuration",type=Path,metavar="FILE")
+
+    maintenance=p.add_argument_group("Maintenance and diagnostics")
+    for name,help in (
+        ("check","Check for a matching upstream build"),("update","Stage verified upstream update; rollback on failure"),
+        ("self-update","Confirm manager source update from pinned GitHub main"),
+        ("rollback","Restore previous configuration/build"),
+        ("test","Benchmark actual server and compare automatically"),
+        ("doctor","Diagnose GPU, driver and service"),("logs","Show systemd journal"),
+        ("version","Print manager version")):
+        operation(maintenance,name,help)
+
+    options=p.add_argument_group("Options")
+    options.add_argument("-h","--help",action="help",help="Show this help message and exit")
+    options.add_argument("--backend",help="Install/switch: vulkan or exact cuda-X.Y")
+    options.add_argument("--gpu",type=int,help="NVIDIA GPU index from --list-backends")
+    options.add_argument("--device",help="Vulkan device ID from actual backend probe")
+    options.add_argument("--prompt",type=int,default=1024,help="Benchmark prompt tokens (default 1024)")
+    options.add_argument("--generate",type=int,default=64,help="Benchmark generated tokens (default 64)")
+    options.add_argument("--json",action="store_true",help="Machine-readable output for supported commands")
+    options.add_argument("--dry-run",action="store_true",help="Preview a command without changing files or services")
+    return p
 
 def main(argv=None):
     raw=list(sys.argv[1:] if argv is None else argv) or ["--help"]
@@ -1098,7 +1156,6 @@ def main(argv=None):
         out(dict(dry_run=True,command=raw,managed_root=str(ROOT),service=str(SERVICE),
                  note="No files, downloads or services changed."),a); return 0
     guard()
-    if a.compare and not a.test: die("--compare requires --test.")
     if not 1<=a.prompt<=32768 or not 1<=a.generate<=4096: die("Invalid benchmark lengths.")
     if any(v is not None for v in (a.backend,a.gpu,a.device)) and a.install is None and a.set_backend is None:
         die("Backend/GPU/device options require --install or --set-backend.")
@@ -1119,7 +1176,11 @@ def main(argv=None):
     if a.config: out(settings(),a); return 0
     if a.get_params:
         cfg=settings(); out({k:cfg[k] for k in sorted(PARAMETERS)},a); return 0
-    if a.list_model: out(model_listing(),a); return 0
+    if a.list_model:
+        result=model_listing()
+        if a.json: out(result,a)
+        else: print_model_listing(result)
+        return 0
     if a.list_devices: out(probe_devices(settings()),a); return 0
     if a.logs: run("journalctl","--user","-u",UNIT,"-n","80","--no-pager",capture=False); return 0
     if a.doctor:
@@ -1131,10 +1192,6 @@ def main(argv=None):
     if a.check:
         cfg=settings(); pkg=catalog().get(cfg["backend"])
         out(dict(installed=cfg["build"],backend=cfg["backend"],newest=pkg["tag"] if pkg else None),a); return 0
-    if a.disk_usage:
-        index=installed_index()
-        out(dict(unique_model_bytes=sum({x["sha256"]:x["size"] for x in index.values()}.values()),
-                 models=index),a); return 0
     if a.self_update: check_manager_destination(require_existing=True)
     with lock():
         if a.self_update: self_update()
@@ -1166,12 +1223,10 @@ def main(argv=None):
             atomic_json(a.export_config,settings())
         elif a.import_config:
             cfg=validate(read_json(a.import_config)); binary(cfg); download_model(cfg["model"]); apply_config(cfg)
-        elif a.set_context is not None or a.set_params or a.set_profile or a.idle_timeout is not None or a.reset_params:
+        elif a.set_params or a.set_profile or a.reset_params:
             cfg=settings()
             if a.reset_params: cfg.update({k:DEFAULT[k] for k in INFERENCE_PARAMETERS})
-            if a.set_context is not None: cfg["context"]=a.set_context
             if a.set_profile: cfg.update(PROFILES[a.set_profile])
-            if a.idle_timeout is not None: cfg["idle_seconds"]=a.idle_timeout
             for pair in a.set_params or []:
                 k,sep,v=pair.partition("=")
                 if not sep or k not in PARAMETERS: die("Unknown setting: "+k)

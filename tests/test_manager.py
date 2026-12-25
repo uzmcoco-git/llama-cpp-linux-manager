@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -274,10 +275,10 @@ class ManagerTests(unittest.TestCase):
     def test_cross_build_benchmark_comparison(self):
         self.install(); self.cli("--test","--json")
         self.packages=m.release_catalog([release("b102")]);self.cli("--update")
-        r=json.loads(self.cli("--test","--compare","--json"))
+        r=json.loads(self.cli("--test","--json"))
         self.assertEqual(r["comparison"]["prompt_per_second_percent"],0)
         self.cli("--set-backend","vulkan","--device","Vulkan1")
-        r=json.loads(self.cli("--test","--compare","--json"))
+        r=json.loads(self.cli("--test","--json"))
         self.assertIsNone(r["comparison"])
 
     def test_vulkan_software_device_not_offered(self):
@@ -308,7 +309,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_stopped_state_update_and_configuration(self):
         self.install();self.cli("--stop");self.assertFalse(self.active)
-        self.cli("--set-context","8192");self.assertFalse(self.active);self.assertTrue(self.enabled)
+        self.cli("--set-params","context=8192");self.assertFalse(self.active);self.assertTrue(self.enabled)
         self.packages=m.release_catalog([release("b102")]); self.cli("--update")
         self.assertFalse(self.active);self.assertEqual(m.settings()["build"],"b102")
         self.cli("--start");self.assertTrue(self.active)
@@ -333,7 +334,7 @@ class ManagerTests(unittest.TestCase):
         self.install(); other=m.PRESETS["Qwen3.5 2B"]
         self.cli("--set-model",other);self.assertEqual(m.settings()["model"],other)
         target=self.root/"saved.json";self.cli("--export-config",str(target))
-        self.cli("--set-context","8192");self.cli("--import-config",str(target))
+        self.cli("--set-params","context=8192");self.cli("--import-config",str(target))
         self.assertEqual(m.settings()["context"],4096)
 
     def test_model_download_checksum(self):
@@ -352,7 +353,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_benchmark_comparison_and_limit(self):
         self.install();self.cli("--test","--json")
-        r=json.loads(self.cli("--test","--compare","--json"))
+        r=json.loads(self.cli("--test","--json"))
         self.assertEqual(r["comparison"]["prompt_per_second_percent"],0)
         self.cli("--test","--prompt","4096",error="exceed context")
         self.assertEqual(len(m.HISTORY.read_text().splitlines()),2)
@@ -360,7 +361,7 @@ class ManagerTests(unittest.TestCase):
     def test_dry_run_and_invalid_settings(self):
         self.cli("--install","--dry-run"); self.assertFalse(m.ROOT.exists())
         self.install(); cfg=m.CONFIG.read_bytes()
-        self.cli("--set-context","99999",error="Invalid context")
+        self.cli("--set-params","context=99999",error="Invalid context")
         self.cli("--set-params","batch=1","ubatch=8",error="ubatch")
         self.assertEqual(m.CONFIG.read_bytes(),cfg)
 
@@ -381,7 +382,7 @@ class ManagerTests(unittest.TestCase):
         self.install()
         self.cli("--disable")
         config=m.CONFIG.read_bytes(); unit=m.SERVICE.read_bytes()
-        old=m.DEST.read_bytes().replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"',1)
+        old=m.DEST.read_bytes().replace(b'VERSION = "0.3.0"',b'VERSION = "0.2.0"',1)
         m.DEST.write_bytes(old)
         self.calls.clear()
         self.cli("--install")
@@ -424,7 +425,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_params_reset_while_stopped_preserves_disabled(self):
         self.install(); self.cli("--disable"); self.cli("--stop")
-        self.cli("--set-context","8192"); self.cli("--reset-params")
+        self.cli("--set-params","context=8192"); self.cli("--reset-params")
         self.assertEqual(m.settings()["context"],m.DEFAULT["context"])
         self.assertFalse(self.enabled or self.active)
 
@@ -498,7 +499,7 @@ class ManagerTests(unittest.TestCase):
     def test_self_update_exact_commit_verified_atomic_without_execution(self):
         self.install()
         raw=m.CONFIG.read_bytes(); unit=m.SERVICE.read_bytes(); calls=list(self.calls)
-        new=SOURCE.read_bytes().replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"',1)+b"\nraise RuntimeError('must never execute downloaded source')\n"
+        new=SOURCE.read_bytes().replace(b'VERSION = "0.3.0"',b'VERSION = "0.3.1"',1)+b"\nraise RuntimeError('must never execute downloaded source')\n"
         with patch.object(m,"github_source_json",self.source_fixture(new)):
             self.cli("--self-update")
         self.assertEqual(m.DEST.read_bytes(),new)
@@ -523,11 +524,11 @@ class ManagerTests(unittest.TestCase):
 
     def test_self_update_confirm_cancel_and_downgrade(self):
         self.install(); before=m.DEST.read_bytes()
-        new=before.replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"',1)
+        new=before.replace(b'VERSION = "0.3.0"',b'VERSION = "0.3.1"',1)
         with patch.object(m,"github_source_json",self.source_fixture(new)),patch.object(m,"confirm",return_value=False):
             self.cli("--self-update")
         self.assertEqual(m.DEST.read_bytes(),before)
-        old=before.replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"',1)
+        old=before.replace(b'VERSION = "0.3.0"',b'VERSION = "0.2.0"',1)
         with patch.object(m,"github_source_json",self.source_fixture(old)):
             self.cli("--self-update",error="downgrade")
         self.assertEqual(m.DEST.read_bytes(),before)
@@ -547,8 +548,79 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(m.ROOT.exists())
         self.assertFalse(m.DEST.exists())
 
-    def test_legacy_update_alias(self):
-        self.install(); self.packages=m.release_catalog([release("b102")])
-        self.cli("--apply"); self.assertEqual(m.settings()["build"],"b102")
+    def test_removed_flags_rejected_without_service_operations(self):
+        cases=(("--test","--compare"),("--apply",),("--list-models",),
+               ("--set-context","4096"),("--idle-timeout","60"),("--disk-usage",))
+        for args in cases:
+            with self.subTest(args=args),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx: m.main(list(args))
+                self.assertEqual(ctx.exception.code,2)
+        self.assertFalse(m.ROOT.exists())
+        self.assertEqual(self.calls,[])
+
+    def test_grouped_cli_help_and_exactly_one_operation(self):
+        result=subprocess.run([sys.executable,str(SOURCE),"--help"],capture_output=True,text=True,check=True)
+        for heading in ("Installation:","Service:","Models:","Parameters and configuration:","Maintenance and diagnostics:","Options:"):
+            self.assertIn(heading,result.stdout)
+        for flag in ("--compare","--apply","--list-models","--set-context","--idle-timeout","--disk-usage"):
+            self.assertNotIn(flag,result.stdout)
+        for args in (["--start","--stop"],["--status","--list-model"],["--json"],["--list-mode"]):
+            result=subprocess.run([sys.executable,str(SOURCE),*args],capture_output=True,text=True)
+            self.assertEqual(result.returncode,2,result.stderr)
+
+    def test_list_model_empty_json_shape_and_total(self):
+        result=json.loads(self.cli("--list-model","--json"))
+        self.assertEqual(set(result),{"models","unique_model_bytes"})
+        self.assertEqual(result["unique_model_bytes"],0)
+        self.assertEqual(len(result["models"]),len(m.PRESETS))
+        self.assertTrue(all(not x["downloaded"] and x["bytes"]==0 and x["sha256"] is None for x in result["models"]))
+        self.assertFalse(m.ROOT.exists())
+
+    def test_list_model_storage_dedup_and_recorded_sha(self):
+        self.install()
+        first=m.settings()["model"]; second=m.PRESETS["Qwen3.5 2B"]; custom="owner/custom:Q4"
+        index=m.installed_index(); meta=index[first].copy()
+        index[second]=meta.copy(); m.atomic_json(m.INDEX,index)
+        self.cli("--download-model",custom)
+        custom_meta=m.installed_index()[custom]
+        # Listing must never rehash the complete model contents.
+        with patch.object(m,"verified_model_identity",side_effect=AssertionError("unexpected full checksum")):
+            result=json.loads(self.cli("--list-model","--json"))
+            text=self.cli("--list-model")
+        self.assertEqual(result["unique_model_bytes"],meta["size"]+custom_meta["size"])
+        records={r["id"]:r for r in result["models"]}
+        self.assertEqual(records[first]["sha256"],meta["sha256"])
+        self.assertEqual(records[second]["bytes"],meta["size"])
+        self.assertTrue(records[first]["downloaded"] and records[second]["downloaded"] and records[custom]["downloaded"])
+        self.assertIn("Total unique managed model storage",text)
+        self.assertIn(f'{result["unique_model_bytes"]:,} bytes',text)
+
+    def test_list_model_excludes_invalid_or_missing_files(self):
+        self.install()
+        first=m.settings()["model"]
+        path=m.model_path(first)
+        original=path.read_bytes()
+        for modified in (b"BAD!"+original[4:],original+b"extra"):
+            path.write_bytes(modified)
+            result=json.loads(self.cli("--list-model","--json"))
+            self.assertEqual(result["unique_model_bytes"],0)
+            self.assertFalse(next(x for x in result["models"] if x["id"]==first)["downloaded"])
+        path.unlink()
+        result=json.loads(self.cli("--list-model","--json"))
+        self.assertEqual(result["unique_model_bytes"],0)
+        self.assertFalse(next(x for x in result["models"] if x["id"]==first)["downloaded"])
+
+    def test_unified_params_context_idle_validation(self):
+        self.install()
+        self.cli("--set-params","context=8192","idle_seconds=60")
+        cfg=m.settings()
+        self.assertEqual(cfg["context"],8192)
+        self.assertEqual(cfg["idle_seconds"],60)
+        self.assertIn(b'"--sleep-idle-seconds" "60"',m.SERVICE.read_bytes())
+        for param in ("context=0","idle_seconds=0","idle_seconds=-2","idle_seconds=86401"):
+            self.cli("--set-params",param,error="Invalid|must be")
+            self.assertEqual(m.settings(),cfg)
+        self.cli("--set-params","idle_seconds=-1")
+        self.assertNotIn(b"--sleep-idle-seconds",m.SERVICE.read_bytes())
 
 if __name__=="__main__": unittest.main(verbosity=2)

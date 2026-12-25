@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.2.0 — command standardization pre-release candidate
+## 0.3.0 — streamlined CLI pre-release candidate
+
+- Removed redundant commands and aliases (breaking CLI change): `--compare` (benchmark comparison is automatic), `--apply` (use `--update`), `--list-models` (use `--list-model`), `--set-context N` and `--idle-timeout N` (use `--set-params context=N` and `--set-params idle_seconds=N`), and `--disk-usage` (now part of model listing).
+- `--list-model` shows per-model sizes and unique managed storage, including JSON output with downloaded status, bytes and recorded SHA-256; missing/invalid files excluded and identical content counted once.
+- Grouped concise CLI help; exact option names required, no legacy aliases; exactly one command per invocation.
+- Runtime behavior, model/backend management, configuration format, update and rollback mechanisms unchanged; real GPU acceptance pending.
+
+## 0.2.0 — command standardization pre-release
 
 - Unified command design: `--get-params`, `--set-params`, and `--reset-params` with model/backend/port/idle preservation.
 - Runtime and autostart operations are independent: start/stop/restart preserve autostart; enable/disable preserve runtime. This changes v0.1.0 combined behavior.
