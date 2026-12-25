@@ -2,7 +2,15 @@
 
 Date: 2026-12-25. Development environment: Linux x86_64, no physical NVIDIA or Vulkan device, no running systemd user session.
 
-## Automated tests — passed
+## v0.2.0 candidate — automated checks passed
+
+- Exact starting checkout was public main `05bcef77cc5a4d850908e19646ff36cbdb54d9e3`; no public repository writes performed.
+- 48 isolated tests (33 earlier tests plus 15 new regressions) passed. Verified manager-only existing-install refresh, independent enable/disable and start/stop/restart, reset and rollback preserving model/backend/port/idle, Fedora generic drop-in allowance versus custom override rejection, automatic comparison and legacy/corrupt benchmark exclusion, server model alias/path mismatch, real model-byte corruption and invalid/cached timings rejection, manager self-update pinned identity/size/syntax/confirmation/downgrade/ownership safety, and `--apply` compatibility.
+- Actual Python compilation and CLI help/version/install/self-update/reset/enable/test dry runs passed. Static `systemd-analyze --user verify` returned 0 for fresh CUDA 12.8, CUDA 13.5 and Vulkan units.
+- Live read-only GitHub pinned-main source fetch succeeded: 49,842 bytes exactly matched the verified starting Git checkout (v0.1.0). This tests source retrieval, not installation of a published v0.2.0 update.
+- No service, driver, or existing installation was changed on the development host. No live hardware or new physical performance result.
+
+## v0.1.0 historical automated tests — passed
 
 - 33 isolated tests run successfully using temporary project paths, simulated systemd lifecycle and GPU responses.
 - Python compile, CLI help and clean install dry run passed.
@@ -10,7 +18,7 @@ Date: 2026-12-25. Development environment: Linux x86_64, no physical NVIDIA or V
 - Verified service ownership/port safeguards, busy-service rejection, backend switch and rollback, failed startup recovery, stopped-state preservation, update, benchmark matching across builds, model/cache protection and confirmed uninstall.
 - Actual `systemd-analyze --user verify` passed for generated CUDA 12.8, CUDA 13.5 and Vulkan units in a temporary runtime directory. This is static unit validation, not a real service start.
 
-## Live upstream asset validation — passed
+## v0.1.0 historical live upstream asset validation — passed
 
 Official llama.cpp release **b13712** (commit 0376b39f9): live GitHub release metadata resolved the following five files, each with its advertised SHA-256 and size.
 
@@ -34,4 +42,4 @@ No physical GPU inference or performance measurement is claimed for the new mana
 
 ## Türkçe
 
-33 otomatik testin tamamı geçti; ayrıca CUDA 12.8, CUDA 13.5 ve Vulkan için beş gerçek resmi arşivin boyut/SHA-256 ve açılma kontrolleri geçti. Üretilen üç systemd servis dosyasının statik doğrulaması başarılı. Test bilgisayarı fiziksel GPU içermediğinden gerçek üretim, VRAM ve hız ölçümü yapılmadı. İlk fiziksel donanım testi için [TESTING.md](TESTING.md) dosyasını kullan.
+v0.2.0 adayında 48 izole otomatik test geçti (15 yeni). Canlı GitHub kaynak doğrulaması başarılı; fiziksel sistem ve GPU testleri henüz yapılmadı. v0.1.0 tarihsel testlerinde 33 otomatik testin tamamı geçti; ayrıca CUDA 12.8, CUDA 13.5 ve Vulkan için beş gerçek resmi arşivin boyut/SHA-256 ve açılma kontrolleri geçti. Üretilen üç systemd servis dosyasının statik doğrulaması başarılı. Test bilgisayarı fiziksel GPU içermediğinden gerçek üretim, VRAM ve hız ölçümü yapılmadı. İlk fiziksel donanım testi için [TESTING.md](TESTING.md) dosyasını kullan.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — command standardization pre-release candidate
+
+- Unified command design: `--get-params`, `--set-params`, and `--reset-params` with model/backend/port/idle preservation.
+- Runtime and autostart operations are independent: start/stop/restart preserve autostart; enable/disable preserve runtime. This changes v0.1.0 combined behavior.
+- Automatic comparable benchmarks with actual local GGUF SHA-256 validation, exact settings/token counts and valid uncached timing; legacy records retained, not compared.
+- Explicitly confirmed manager-only `--self-update` from pinned GitHub main, exact Git blob identity/size/syntax validation and atomic replacement. No independent signature; no code execution during update.
+- `--apply` is an alias for binary updates, `--compare` accepted for compatibility.
+- Allow only Fedora’s generic timeout-only systemd drop-in; custom overrides remain protected.
+- Regression tests and bilingual usage/migration docs updated. Physical GPU validation remains pending.
+
 ## 0.1.0 — initial pre-release candidate
 
 - Linux x86_64 systemd user-level service manager; no sudo required.

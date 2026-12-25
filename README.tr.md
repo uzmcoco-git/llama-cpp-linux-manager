@@ -1,6 +1,6 @@
 # llama.cpp Linux Yöneticisi
 
-[English](README.md) | **Türkçe** · **v0.1.0 · ön sürüm adayı · donanım testi bekliyor**
+[English](README.md) | **Türkçe** · **v0.2.0 · ön sürüm adayı · donanım testi bekliyor**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-linux-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-linux-manager/actions/workflows/tests.yml)
 
@@ -49,19 +49,26 @@ llama-manager --set-backend vulkan
 | `--list-devices` | Seçili backend'in gerçekten algıladığı cihazlar. |
 | `--list-model`, `--set-model [MODEL]` | Model listeleme/seçme. |
 | `--download-model`, `--remove-model` | Doğrulanmış model indirme/kaldırma; aktif ve geri dönüş modeli korunur. |
-| `--check`, `--update`, `--rollback` | Seçili backend'in yeni sürümü ve önceki ayar/derlemeye dönüş. |
-| `--start`, `--stop`, `--restart` | Servisi başlat/durdur/yeniden başlat. |
-| `--enable`, `--disable` | Otomatik başlatmayı aç/kapat. |
+| `--check`, `--update` (`--apply`), `--rollback` | Seçili backend'in yeni sürümü ve önceki ayar/derlemeye dönüş. |
+| `--start`, `--stop`, `--restart` | Sadece çalışma durumunu değiştir; otomatik başlatma ayarını koru. |
+| `--enable`, `--disable` | Otomatik başlatmayı aç/kapat; çalışan servisi etkilemez. |
 | `--status`, `--doctor`, `--logs` | Durum, tanılama ve servis kayıtları. |
-| `--config`, `--set-params KEY=VALUE ...` | Doğrulanan parametreleri gör/değiştir. |
-| `--set-context N`, `--set-profile fast|balanced|long` | Bağlam ve 2K/4K/8K başlangıç profilleri. |
+| `--config`, `--get-params` | Tüm ayarları ya da yalnız parametreleri göster. |
+| `--set-params KEY=VALUE ...`, `--reset-params` | Parametreleri değiştir veya temkinli üretim varsayılanlarına dön. |
+| `--set-context N`, `--set-profile fast\|balanced\|long` | Bağlam ve 2K/4K/8K başlangıç profilleri. |
 | `--idle-timeout N` | Desteklenen yerleşik uyku süresi; varsayılan -1 (kapalı). |
 | `--export-config FILE`, `--import-config FILE` | Ayar dışa/içe aktarma; derleme yerelde bulunmalı. |
 | `--disk-usage` | Yönetilen model önbelleği boyutları. |
-| `--test [--compare] [--json]` | Gerçek ölçüm ve eşleşen önceki test ile karşılaştırma. |
+| `--test [--compare] [--json]` | Gerçek ölçüm ve önceki doğrulanmış eşleşen testle otomatik karşılaştırma. |
 | `--uninstall` | Onaylı tam yönetici kaldırma. |
 | `--help`, `--version`, `--dry-run` | Yardım, yönetici sürümü, değişiklik yapmadan önizleme. |
-| `--self-update` | Güvenilir sürüm doğrulama mekanizmasına kadar kapalı. |
+| `--self-update` | Sabitlenmiş main commit'inden doğrulanmış yönetici kodunu onayla değiştir; servis yeniden başlamaz. |
+
+## v0.1.0'dan yükseltme
+
+v0.2.0 kaynak arşivini indirip aç. Mevcut yönetilen kurulumda `python3 ./llama-manager --install` çalıştır: sadece yönetici komutu yenilenir, ayarlar, modeller, servis durumu ve backend korunur. Tekrar derleme indirilmesi gerekmez. Bu geçişten sonra `llama-manager --self-update` deponun sabitlenmiş main commit'indeki kaynak kodu doğrular ve onayla kurar. Atomik değiştirme öncesinde Git blob SHA, dosya boyutu ve Python sözdizimi kontrol edilir. Eski sürüme dönüş veya ilgisiz komut üzerine yazma reddedilir. Bağımsız dijital imza doğrulaması yapılmaz; GitHub deposuna ve HTTPS bağlantısına güvenilir. llama.cpp ikilisini güncellemek için `--update` kullan.
+
+**v0.2.0 davranış değişikliği:** çalışma ve otomatik başlatma birbirinden ayrıdır. İkisini birden etkinleştirmek için önce `--enable`, sonra `--start`; ikisini kapatmak için önce `--disable`, sonra `--stop` çalıştır. Otomatik başlatma systemd kullanıcı oturumuna bağlıdır (normalde oturum açılışında; oturum açmadan sistem başlangıcı için linger gerekir). Yeniden başlatma bu ayarı değiştirmez.
 
 ## Yapılandırma
 
@@ -77,8 +84,12 @@ llama-manager --set-backend
 llama-manager --list-devices
 llama-manager --set-model
 llama-manager --set-context 8192
+llama-manager --get-params
 llama-manager --set-params gpu_layers=15 threads=4
+llama-manager --reset-params
 ```
+
+Sıfırlama sadece üretim parametrelerini (`context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`, `cache_v`, `flash_attn`) yukarıdaki temkinli varsayılanlara döndürür. Model/takma ad, backend/cihaz, derleme, API portu ve uyku ayarı korunur. Makine tarafından okunabilir çıktı için `--get-params --json` kullan.
 
 Dosyalar: `~/.local/bin/llama-manager`, `~/.local/share/llama-linux-manager/` (derlemeler, modeller, ayarlar), `~/.config/systemd/user/llama-linux-manager.service`. Global kurulum yapılmaz. Eski derlemeler geri dönüş için korunur.
 
@@ -86,10 +97,10 @@ Dosyalar: `~/.local/bin/llama-manager`, `~/.local/share/llama-linux-manager/` (d
 
 ```bash
 llama-manager --test
-llama-manager --test --prompt 2048 --generate 64 --compare --json
+llama-manager --test --prompt 2048 --generate 64 --json
 ```
 
-Gerçek önbelleksiz prompt ve çıktı hızı ölçülür. Aynı model, ayarlar ve token sayıları eşleştirilir; aynı backend'in farklı upstream derlemeleri karşılaştırılabilir. Test sonrası RSS ve varsa NVIDIA GPU bilgileri gösterilir. Tahmini skor veya tepe VRAM ölçümü raporlanmaz. Yeni yöneticinin fiziksel donanım ölçümleri bekleniyor.
+Gerçek GGUF dosyasının SHA-256 değeri doğrulanır (büyük modellerde zaman alabilir), önbelleksiz prompt ve çıktı hızı ölçülür. Doğrulanmış model, ayar ve token sayıları eşleşirse en son uygun v0.2.0 testi ile otomatik karşılaştırılır. Eski doğrulanmamış kayıtlar korunur ancak referans olmaz; `--compare` uyumluluk için geçerlidir. Aynı backend'in farklı upstream derlemeleri karşılaştırılabilir. Test sonrası RSS ve varsa NVIDIA GPU bilgileri gösterilir. Önbellekli, kesilmiş veya geçersiz ölçümler reddedilir. Tahmini skor veya tepe VRAM ölçümü raporlanmaz. Yeni yöneticinin fiziksel donanım ölçümleri bekleniyor.
 
 ## Yerel API ve istemciler
 

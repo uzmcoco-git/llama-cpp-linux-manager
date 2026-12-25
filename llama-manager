@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """User-level llama.cpp service manager for Linux. Standard library only."""
 import argparse
+import base64
+import binascii
 import contextlib
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -14,6 +17,7 @@ import ctypes.util
 import tarfile
 import re
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -22,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 UNIT = "llama-linux-manager.service"
 HOME = Path.home()
 ROOT = HOME / ".local" / "share" / "llama-linux-manager"
@@ -34,6 +38,10 @@ CONFIG = ROOT / "config.json"
 PREVIOUS = ROOT / "previous.json"
 INDEX = ROOT / "models.json"
 HISTORY = ROOT / "benchmarks.jsonl"
+REPO = "https://api.github.com/repos/uzmcoco-git/llama-cpp-linux-manager"
+MANAGER_MARKER = b'"""User-level llama.cpp service manager for Linux. Standard library only."""'
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+BENCH_PROTOCOL = 1
 
 PRESETS = {
     "Qwen3.5 4B": "unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
@@ -54,6 +62,7 @@ PROFILES = {
 }
 PARAMETERS = {"context", "gpu_layers", "threads", "batch", "ubatch", "cache_k",
               "cache_v", "flash_attn", "idle_seconds", "port"}
+INFERENCE_PARAMETERS = PARAMETERS - {"port", "idle_seconds"}
 
 
 class Error(Exception):
@@ -354,11 +363,89 @@ def smoke_generation(cfg):
         die("Model generation smoke test failed: "+str(exc))
 
 
-def check_manager_destination():
-    if DEST.is_symlink(): die("Refusing symbolic-link manager.")
-    if DEST.exists() and b"llama.cpp service manager for Linux" not in DEST.read_bytes()[:500]:
+def check_manager_destination(require_existing=False):
+    # Never overwrite unrelated commands or symbolic-link paths.
+    for path in (DEST, *DEST.parents):
+        if path.is_symlink(): die("Refusing symbolic-link manager path: "+str(path))
+    if not DEST.exists():
+        if require_existing: die("Manager not installed. Run --install first.")
+        return
+    if not DEST.is_file() or DEST.stat().st_size > MAX_SOURCE_BYTES:
+        die("Different command already exists at "+str(DEST))
+    if MANAGER_MARKER not in DEST.read_bytes()[:500]:
         die("Different command already exists at "+str(DEST))
 
+
+def github_source_json(url):
+    if not url.startswith(REPO + "/"):
+        die("Invalid manager update source.")
+    req=urllib.request.Request(url,headers={
+        "Accept":"application/vnd.github+json","User-Agent":f"llama-manager/{VERSION}"})
+    # No API tokens or untrusted repository URLs accepted. Redirects rejected.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            die("Unexpected manager update redirect.")
+    with urllib.request.build_opener(NoRedirect()).open(req,timeout=30) as response:
+        if response.geturl()!=url: die("Unexpected manager update URL.")
+        data=response.read(MAX_SOURCE_BYTES*2+1)
+    if len(data)>MAX_SOURCE_BYTES*2: die("Manager source metadata too large.")
+    result=json.loads(data)
+    if not isinstance(result,dict): die("Invalid manager source metadata.")
+    return result
+
+
+def source_version(data):
+    if not data.startswith(b"#!/usr/bin/env python3\n") or MANAGER_MARKER not in data[:500]:
+        die("Downloaded file is not the Linux manager.")
+    try:
+        text=data.decode("utf-8")
+        match=re.search(r'^VERSION = "(\d+\.\d+\.\d+)"$', text, re.M)
+        if not match: die("Manager version missing.")
+        compile(text,"llama-manager","exec")  # syntax validation only; never execute it.
+        return tuple(map(int,match.group(1).split(".")))
+    except (SyntaxError, UnicodeError) as exc:
+        die("Manager source syntax/encoding invalid: "+str(exc))
+
+
+def fetch_manager_source():
+    ref=github_source_json(REPO+"/git/ref/heads/main").get("object",{})
+    if not isinstance(ref,dict): die("Invalid main ref metadata.")
+    commit=ref.get("sha","")
+    if ref.get("type")!="commit" or not isinstance(commit,str) or not re.fullmatch(r"[a-f0-9]{40}",commit):
+        die("No valid pinned main commit returned.")
+    obj=github_source_json(REPO+"/contents/llama-manager?ref="+commit)
+    sha=obj.get("sha",""); size=obj.get("size"); content=obj.get("content")
+    if (obj.get("type")!="file" or obj.get("path")!="llama-manager" or
+        obj.get("encoding")!="base64" or not isinstance(sha,str) or
+        not re.fullmatch(r"[a-f0-9]{40}",sha) or type(size) is not int or
+        not 0<size<=MAX_SOURCE_BYTES or not isinstance(content,str)):
+        die("Invalid pinned manager blob metadata.")
+    try: data=base64.b64decode("".join(content.split()),validate=True)
+    except (binascii.Error,ValueError): die("Invalid manager blob encoding.")
+    actual=hashlib.sha1(b"blob "+str(len(data)).encode()+b"\x00"+data).hexdigest()
+    if len(data)!=size or actual!=sha: die("Manager blob checksum/size mismatch.")
+    source_version(data)
+    return commit,data
+
+
+def self_update():
+    check_manager_destination(require_existing=True)
+    previous=DEST.read_bytes()
+    current_version=source_version(previous)
+    commit,data=fetch_manager_source()
+    if data==previous:
+        message("Manager already matches pinned main commit "+commit+"."); return
+    if source_version(data)<current_version:
+        die("Refusing downgrade; remote manager version is older.")
+    print("Source: "+REPO.removeprefix("https://api.github.com/repos/")+
+          " (main commit "+commit+")")
+    print("Destination: "+str(DEST))
+    print("Git blob identity and syntax verified. No independent signature; trust the repository and HTTPS.")
+    if not confirm("Replace only the manager command?"): return
+    check_manager_destination(require_existing=True)
+    if DEST.read_bytes()!=previous: die("Manager changed during update; try again.")
+    atomic_bytes(DEST,data,0o755)
+    message("Manager updated; existing services, models and settings unchanged.")
 
 def copy_manager():
     check_manager_destination()
@@ -398,47 +485,97 @@ def remove_model(identifier):
     message("Model removed.")
 
 
-def test_model(prompt_n,gen_n,compare=False):
+def file_state(st):
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+def verify_benchmark_server(cfg,weight):
+    listing=api(cfg,"/v1/models")
+    models=listing.get("data",[]) if isinstance(listing,dict) else []
+    if not isinstance(models,list) or not any(isinstance(m,dict) and m.get("id")==cfg["alias"] for m in models):
+        die("Benchmark server model alias differs from managed configuration.")
+    props=api(cfg,"/props")
+    if not isinstance(props,dict): die("Invalid benchmark server properties.")
+    generation=props.get("default_generation_settings")
+    actual=props.get("model_path") or (generation.get("model_path") if isinstance(generation,dict) else None)
+    if actual and (not isinstance(actual,str) or not Path(actual).is_absolute() or Path(actual).resolve()!=weight.resolve()):
+        die("Benchmark server reports a different model file.")
+
+
+def verified_model_identity(cfg):
+    # Benchmark comparison must use actual verified local weight contents, not just metadata.
+    path=model_path(cfg["model"])
+    expected=installed_index()[cfg["model"]]["sha256"]
+    digest=hashlib.sha256()
+    with path.open("rb") as f:
+        before=os.fstat(f.fileno())
+        for chunk in iter(lambda:f.read(1024*1024),b""): digest.update(chunk)
+        after=os.fstat(f.fileno())
+    current=path.stat()
+    if file_state(before)!=file_state(after) or file_state(after)!=file_state(current) or digest.hexdigest()!=expected:
+        die("Model changed or SHA-256 mismatch; no comparable benchmark saved.")
+    return expected,path,file_state(current)
+
+
+def comparable_record(old,record):
+    if not isinstance(old,dict) or old.get("benchmark_protocol")!=BENCH_PROTOCOL:
+        return False
+    old_cfg=old.get("config")
+    if not isinstance(old_cfg,dict): return False
+    if {k:v for k,v in old_cfg.items() if k!="build"}!={k:v for k,v in record["config"].items() if k!="build"}:
+        return False
+    if not all(old.get(k)==record[k] for k in ("model_sha256","prompt_requested","generated_requested")):
+        return False
+    if not isinstance(old.get("timestamp"),str) or not isinstance(old.get("timings"),dict):
+        return False
+    return all(type(old["timings"].get(k)) in (int,float) and math.isfinite(old["timings"][k])
+               and old["timings"][k]>0 for k in ("prompt_per_second","predicted_per_second"))
+
+
+def test_model(prompt_n,gen_n,compare=True):
     cfg=settings()
+    check_owned(cfg)
     if not loaded() or not api_health(cfg): die("Service not ready. Run --start.")
     if prompt_n+gen_n+16>cfg["context"]: die("Test input + output would exceed context.")
     ensure_idle(cfg)
+    model_sha,weight,weight_state=verified_model_identity(cfg)
     # Wake sleeping service first. Clear caching for the timed run.
     api(cfg,"/completion",{"prompt":"Warmup","n_predict":1,"cache_prompt":False},timeout=120)
+    verify_benchmark_server(cfg,weight)
     tokens=api(cfg,"/tokenize",{"content":"The quick brown fox jumps over the lazy dog. "+("Each new test line verifies local inference. "* (prompt_n+20))})["tokens"][:prompt_n]
     if len(tokens)!=prompt_n: die("Could not construct the requested prompt length.")
     ensure_idle(cfg)
     response=api(cfg,"/completion",{"prompt":tokens,"n_predict":gen_n,"ignore_eos":True,"temperature":0,"cache_prompt":False},timeout=600)
     t=response.get("timings",{})
     names=("prompt_n","predicted_n","prompt_per_second","predicted_per_second","prompt_ms","predicted_ms")
-    if not all(isinstance(t.get(k),(int,float)) for k in names): die("Server returned no complete timings.")
-    if t.get("cache_n",0)!=0 or t["prompt_n"]!=prompt_n or t["predicted_n"]!=gen_n:
+    if not all(type(t.get(k)) in (int,float) and math.isfinite(t[k]) and t[k]>0 for k in names):
+        die("Server returned no complete positive timings.")
+    if t.get("cache_n")!=0 or t["prompt_n"]!=prompt_n or t["predicted_n"]!=gen_n:
         die("Benchmark was cached or truncated; no comparable record was saved.")
-    record=dict(timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), model=cfg["model"],
-                model_sha256=installed_index()[cfg["model"]]["sha256"],
-                config=cfg.copy(),build=result_status()["llama_cpp_version"],
+    if settings()!=cfg or not loaded() or model_path(cfg["model"])!=weight or weight.is_symlink() or file_state(weight.stat())!=weight_state:
+        die("Model or settings changed during benchmark; no record saved.")
+    check_owned(cfg)
+    verify_benchmark_server(cfg,weight)
+    record=dict(benchmark_protocol=BENCH_PROTOCOL,timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                model=cfg["model"],model_sha256=model_sha,config=cfg.copy(),build=result_status()["llama_cpp_version"],
                 prompt_requested=prompt_n,generated_requested=gen_n,timings=t,
                 process_rss_mib=memory_rss(),gpu_status=nvidia_metrics())
     if HISTORY.is_symlink(): die("Refusing symbolic-link benchmark history.")
+    if HISTORY.exists() and HISTORY.stat().st_size>10*1024**2: die("Benchmark history too large; archive it first.")
     prior=None
     if compare and HISTORY.exists():
         for line in reversed(HISTORY.read_text().splitlines()):
             try: old=json.loads(line)
             except ValueError: continue
-            old_cfg=old.get("config",{})
-            same_settings={k:v for k,v in old_cfg.items() if k!="build"}=={k:v for k,v in record["config"].items() if k!="build"}
-            if same_settings and all(old.get(k)==record[k] for k in ("model_sha256","prompt_requested","generated_requested")):
-                prior=old; break
-    with HISTORY.open("a") as h: h.write(json.dumps(record)+"\n")
+            if comparable_record(old,record): prior=old; break
+    with HISTORY.open("a") as h: h.write(json.dumps(record,allow_nan=False)+"\n")
     if compare:
         record["comparison"]=None
         if prior:
             record["comparison"]={"previous_timestamp":prior["timestamp"],"previous_build":prior.get("build")}
             for key in ("prompt_per_second","predicted_per_second"):
-                n=prior["timings"].get(key,0)
-                record["comparison"][key+"_percent"]=(t[key]/n-1)*100 if n>0 else None
+                record["comparison"][key+"_percent"]=(t[key]/prior["timings"][key]-1)*100
     return record
-
 
 def out(value,args):
     if getattr(args,"json",False):
@@ -790,7 +927,9 @@ def check_owned(cfg=None):
     if show.returncode and not show.stdout.strip() and not re.search(r"not (?:be )?found",show.stderr,re.I): die("Cannot inspect systemd user unit: "+show.stderr.strip()[:300])
     info=dict(line.split("=",1) for line in show.stdout.splitlines() if "=" in line)
     frag=info.get("FragmentPath","")
-    if (frag and Path(frag).resolve()!=SERVICE.resolve()) or info.get("DropInPaths"):
+    # Fedora provides this generic timeout-only drop-in; all custom overrides stay protected.
+    dropins=shlex.split(info.get("DropInPaths",""))
+    if (frag and Path(frag).resolve()!=SERVICE.resolve()) or any(path!="/usr/lib/systemd/user/service.d/10-timeout-abort.conf" for path in dropins):
         die("A different systemd unit or overrides exist. Preserved unchanged.")
     if raw is None and (frag or loaded()): die("Unmanaged service exists.")
     return raw
@@ -929,12 +1068,13 @@ def parser():
         "update":"Verify and stage new matching build; rollback on failure","test":"Benchmark actual server",
         "status":"Model, backend, service and health","list-model":"List preset and downloaded models",
         "list-backends":"Detect NVIDIA GPUs and show compatible available CUDA/Vulkan packages",
-        "list-devices":"Probe selected backend's actual devices","start":"Enable/start","stop":"Disable/stop",
+        "list-devices":"Probe selected backend's actual devices","start":"Start runtime only (keep autostart setting)","stop":"Stop runtime only (keep autostart setting)",
         "restart":"Restart idle service","logs":"Show systemd journal","doctor":"Diagnose GPU, driver and service",
-        "config":"Print validated configuration","rollback":"Restore previous config/build",
-        "enable":"Enable and start","disable":"Disable and stop","version":"Print manager version",
-        "disk-usage":"Show model storage","self-update":"Reserved until a trusted release channel exists"}.items():
-        g.add_argument("--"+n,*({"list-model":["--list-models"]}.get(n,[])),action="store_true",help=h)
+        "config":"Print validated full configuration","get-params":"Print inference parameters and service tuning options",
+        "reset-params":"Restore inference defaults; preserve model/backend, port and idle settings","rollback":"Restore previous config/build",
+        "enable":"Enable login autostart only","disable":"Disable login autostart only","version":"Print manager version",
+        "disk-usage":"Show model storage","self-update":"Confirm and install verified manager source from pinned upstream main commit"}.items():
+        g.add_argument("--"+n,*({"list-model":["--list-models"],"update":["--apply"]}.get(n,[])),action="store_true",help=h)
     g.add_argument("--set-context",type=int)
     g.add_argument("--set-params",nargs="+",metavar="KEY=VALUE")
     g.add_argument("--set-profile",choices=PROFILES)
@@ -944,7 +1084,7 @@ def parser():
     p.add_argument("--backend",help="Install: vulkan or exact cuda-X.Y")
     p.add_argument("--gpu",type=int,help="NVIDIA GPU index from --list-backends")
     p.add_argument("--device",help="Vulkan device ID from actual backend probe")
-    p.add_argument("--compare",action="store_true")
+    p.add_argument("--compare",action="store_true",help="Compatibility flag: --test compares automatically")
     p.add_argument("--prompt",type=int,default=1024); p.add_argument("--generate",type=int,default=64)
     p.add_argument("--json",action="store_true"); p.add_argument("--dry-run",action="store_true")
     return p
@@ -977,6 +1117,8 @@ def main(argv=None):
         return 0
     if a.status: out(result_status(),a); return 0
     if a.config: out(settings(),a); return 0
+    if a.get_params:
+        cfg=settings(); out({k:cfg[k] for k in sorted(PARAMETERS)},a); return 0
     if a.list_model: out(model_listing(),a); return 0
     if a.list_devices: out(probe_devices(settings()),a); return 0
     if a.logs: run("journalctl","--user","-u",UNIT,"-n","80","--no-pager",capture=False); return 0
@@ -993,9 +1135,10 @@ def main(argv=None):
         index=installed_index()
         out(dict(unique_model_bytes=sum({x["sha256"]:x["size"] for x in index.values()}.values()),
                  models=index),a); return 0
-    if a.self_update: die("Self-update disabled pending trusted release integrity mechanism.")
+    if a.self_update: check_manager_destination(require_existing=True)
     with lock():
-        if a.install is not None:
+        if a.self_update: self_update()
+        elif a.install is not None:
             check_manager_destination()
             if CONFIG.exists():
                 check_owned(settings())
@@ -1023,8 +1166,9 @@ def main(argv=None):
             atomic_json(a.export_config,settings())
         elif a.import_config:
             cfg=validate(read_json(a.import_config)); binary(cfg); download_model(cfg["model"]); apply_config(cfg)
-        elif a.set_context is not None or a.set_params or a.set_profile or a.idle_timeout is not None:
+        elif a.set_context is not None or a.set_params or a.set_profile or a.idle_timeout is not None or a.reset_params:
             cfg=settings()
+            if a.reset_params: cfg.update({k:DEFAULT[k] for k in INFERENCE_PARAMETERS})
             if a.set_context is not None: cfg["context"]=a.set_context
             if a.set_profile: cfg.update(PROFILES[a.set_profile])
             if a.idle_timeout is not None: cfg["idle_seconds"]=a.idle_timeout
@@ -1039,12 +1183,14 @@ def main(argv=None):
         elif a.start or a.enable or a.restart or a.stop or a.disable:
             cfg=settings()
             if not check_owned(cfg): die("Managed service missing.")
-            if a.stop or a.disable: systemctl("disable","--now",UNIT)
+            if a.enable: systemctl("enable",UNIT)
+            elif a.disable: systemctl("disable",UNIT)
+            elif a.stop: systemctl("stop",UNIT)
             else:
                 if a.restart and loaded(): ensure_idle(cfg); systemctl("stop",UNIT)
-                start_service(cfg,enable=True)
+                start_service(cfg)
         elif a.test:
-            r=test_model(a.prompt,a.generate,a.compare)
+            r=test_model(a.prompt,a.generate)
             if a.json: out(r,a)
             else:
                 t=r["timings"]
@@ -1062,7 +1208,7 @@ def main(argv=None):
                     print("VRAM used (MiB):  ",card["vram_used_mib"])
                     print("VRAM free (MiB):  ",card["vram_free_mib"])
                     print("Utilization (%):  ",card["utilization_percent"])
-                if a.compare: out(r.get("comparison") or "No matching benchmark.",a)
+                out(r.get("comparison") or "No matching verified benchmark.",a)
     return 0
 
 

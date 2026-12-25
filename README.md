@@ -1,6 +1,6 @@
 # llama.cpp Linux Manager
 
-**English** | [Türkçe](README.tr.md) · **v0.1.0 · pre-release candidate · hardware validation pending**
+**English** | [Türkçe](README.tr.md) · **v0.2.0 · pre-release candidate · hardware validation pending**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-linux-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-linux-manager/actions/workflows/tests.yml)
 
@@ -49,19 +49,26 @@ llama-manager --set-backend vulkan
 | `--list-devices` | Probe actual devices in installed selected build. |
 | `--list-model`, `--set-model [MODEL]` | List/switch models. |
 | `--download-model`, `--remove-model` | Manage verified downloads; active/rollback weights protected. |
-| `--check`, `--update`, `--rollback` | Check/upgrade exact selected backend and restore previous saved settings/build. |
-| `--start`, `--stop`, `--restart` | Manage user service; start enables autostart, stop disables it. |
-| `--enable`, `--disable` | Enable/start or disable/stop. |
+| `--check`, `--update` (`--apply`), `--rollback` | Check/upgrade exact selected backend and restore previous saved settings/build. |
+| `--start`, `--stop`, `--restart` | Manage current service runtime only; preserve autostart. |
+| `--enable`, `--disable` | Enable/disable autostart independently; do not start/stop runtime. |
 | `--status`, `--doctor`, `--logs` | Inspect health, backend, device, driver and journal. |
-| `--config`, `--set-params KEY=VALUE ...` | Show/adjust validated inference settings. |
-| `--set-context N`, `--set-profile fast|balanced|long` | Set context or 2K/4K/8K starting profiles. |
+| `--config`, `--get-params` | Show full configuration or validated parameters only. |
+| `--set-params KEY=VALUE ...`, `--reset-params` | Adjust parameters or restore conservative inference defaults. |
+| `--set-context N`, `--set-profile fast\|balanced\|long` | Set context or 2K/4K/8K starting profiles. |
 | `--idle-timeout N` | Enable native sleep when supported; default -1 (disabled). |
 | `--export-config FILE`, `--import-config FILE` | Export/import validated configuration; build must already be managed locally. |
 | `--disk-usage` | Model cache and unique byte count. |
-| `--test [--compare] [--json]` | Benchmark actual server, compare matching earlier test. |
+| `--test [--compare] [--json]` | Benchmark actual server; automatically compare an earlier verified matching test. |
 | `--uninstall` | Confirm before removing all manager-owned files and models. |
 | `--help`, `--version`, `--dry-run` | Help, manager version, or no-change operation preview. |
-| `--self-update` | Reserved; disabled until trusted release integrity mechanism exists. |
+| `--self-update` | Confirm replacement of manager command from verified pinned main source; no service restart. |
+
+## Upgrade from v0.1.0
+
+Download the v0.2.0 source archive, extract it, then run `python3 ./llama-manager --install` for an existing managed installation. This refreshes only the manager executable; existing settings, models, service state and backend remain unchanged. No separate backend download is needed. After this migration, `llama-manager --self-update` can check and install the exact source from the repository's pinned main commit, after explicit confirmation. The Git blob hash, byte count and Python syntax are verified before an atomic replacement. Downgrades and unrelated files are refused. It does **not** verify an independent signature; the trust boundary is this GitHub repository and HTTPS. Use `--update` to update the llama.cpp binary instead.
+
+**Behavior change in v0.2.0:** runtime and autostart are separate. Use `--enable` then `--start` for both; use `--disable` then `--stop` to turn both off. Autostart means the systemd user-session target (normally login; boot without login depends on systemd linger). Restart preserves the autostart setting.
 
 ## Configuration
 
@@ -79,8 +86,12 @@ llama-manager --set-backend
 llama-manager --list-devices
 llama-manager --set-model
 llama-manager --set-context 8192
+llama-manager --get-params
 llama-manager --set-params gpu_layers=15 threads=4
+llama-manager --reset-params
 ```
+
+The reset restores only inference tunables (`context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`, `cache_v`, `flash_attn`) to the conservative defaults above. It preserves the model/alias, backend/device, build, API port and idle timer. Run `--get-params --json` for machine-readable values.
 
 Files: `~/.local/bin/llama-manager`, `~/.local/share/llama-linux-manager/` (builds, models and saved settings), `~/.config/systemd/user/llama-linux-manager.service`. No global install. Backend and old build files are kept for rollback; remove all managed files with confirmed uninstall.
 
@@ -88,10 +99,10 @@ Files: `~/.local/bin/llama-manager`, `~/.local/share/llama-linux-manager/` (buil
 
 ```bash
 llama-manager --test
-llama-manager --test --prompt 2048 --generate 64 --compare --json
+llama-manager --test --prompt 2048 --generate 64 --json
 ```
 
-The benchmark measures actual prompt and generation rates using uncached requests, records matching model/settings/token counts, and includes post-test RSS and available NVIDIA GPU readings. It does not fabricate a comparison, peak GPU memory or score. Same-backend comparisons exclude upstream build ID from match criteria so updates can be evaluated. Current project-specific hardware measurements are pending.
+The benchmark hashes the actual managed GGUF against its verified SHA-256 (this may take time for large models), measures uncached prompt and generation rates, records verified model/settings/token counts, and includes post-test RSS and available NVIDIA GPU readings. It automatically compares the most recent compatible v0.2.0 benchmark, if present; previous unverified benchmark records are retained but not used as baselines. `--compare` remains accepted for compatibility. Same-backend comparisons exclude upstream build ID from match criteria so updates can be evaluated. Cached, truncated or invalid timings are rejected. No fabricated comparison, peak GPU memory or score. Current project-specific hardware measurements are pending.
 
 ## Local API and clients
 
