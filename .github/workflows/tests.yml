@@ -23,3 +23,5 @@ jobs:
           python3 ./llama-manager --reset-params --dry-run
           python3 ./llama-manager --enable --dry-run
           python3 ./llama-manager --version
+          python3 ./llama-manager --list-model --dry-run --json
+          python3 ./llama-manager --set-params context=8192 idle_seconds=-1 --dry-run
