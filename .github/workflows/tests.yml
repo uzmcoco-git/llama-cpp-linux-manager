@@ -19,3 +19,7 @@ jobs:
         run: |
           python3 ./llama-manager --help
           python3 ./llama-manager --install --dry-run --json
+          python3 ./llama-manager --self-update --dry-run
+          python3 ./llama-manager --reset-params --dry-run
+          python3 ./llama-manager --enable --dry-run
+          python3 ./llama-manager --version
