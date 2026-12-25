@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import hashlib
 import importlib.machinery
@@ -173,7 +174,7 @@ class ManagerTests(unittest.TestCase):
           PREVIOUS=app/"previous.json",INDEX=app/"models.json",HISTORY=app/"benchmarks.jsonl").items():
             self.mock(k,v)
         self.active=False; self.enabled=False; self.busy=False; self.fail_health=False
-        self.port_busy=False; self.external=False; self.calls=[]
+        self.port_busy=False; self.external=False; self.dropins=""; self.calls=[]
         self.packages=m.release_catalog([release("b101")])
         self.mock("guard",lambda:None); self.mock("run",self.fake_run)
         self.mock("gpus",lambda:[LEGACY,MODERN]); self.mock("catalog",lambda:self.packages)
@@ -205,7 +206,7 @@ class ManagerTests(unittest.TestCase):
             if op=="is-enabled": return rr(0 if self.enabled else 1)
             if op=="show":
                 fragment="/etc/systemd/user/external.service" if self.external else str(m.SERVICE) if m.SERVICE.exists() else ""
-                return rr(0,"FragmentPath="+fragment+"\nDropInPaths=\n")
+                return rr(0,"FragmentPath="+fragment+"\nDropInPaths="+self.dropins+"\n")
             if op=="start": self.active=True;return rr()
             if op=="stop": self.active=False;return rr()
             if op=="enable": self.enabled=True;return rr()
@@ -228,7 +229,8 @@ class ManagerTests(unittest.TestCase):
 
     def fake_api(self,cfg,path,data=None,timeout=10):
         if path=="/health": return {"status":"ok" if self.active else "loading"}
-        if path=="/props": return {"sleeping":False}
+        if path=="/props": return {"sleeping":False,"model_path":str(m.model_path(cfg["model"]))}
+        if path=="/v1/models": return {"data":[{"id":cfg["alias"]}]}
         if path.startswith("/slots"): return [{"is_processing":self.busy}]
         if path=="/tokenize": return {"tokens":list(range(6000))}
         if path=="/completion":
@@ -306,7 +308,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_stopped_state_update_and_configuration(self):
         self.install();self.cli("--stop");self.assertFalse(self.active)
-        self.cli("--set-context","8192");self.assertFalse(self.active);self.assertFalse(self.enabled)
+        self.cli("--set-context","8192");self.assertFalse(self.active);self.assertTrue(self.enabled)
         self.packages=m.release_catalog([release("b102")]); self.cli("--update")
         self.assertFalse(self.active);self.assertEqual(m.settings()["build"],"b102")
         self.cli("--start");self.assertTrue(self.active)
@@ -374,5 +376,179 @@ class ManagerTests(unittest.TestCase):
         self.cli("--remove-model",orig,error="active model")
         other=m.PRESETS["Qwen3.5 2B"];self.cli("--set-model",other)
         self.cli("--remove-model",orig,error="rollback")
+
+    def test_existing_install_refresh_preserves_service_state(self):
+        self.install()
+        self.cli("--disable")
+        config=m.CONFIG.read_bytes(); unit=m.SERVICE.read_bytes()
+        old=m.DEST.read_bytes().replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"',1)
+        m.DEST.write_bytes(old)
+        self.calls.clear()
+        self.cli("--install")
+        self.assertEqual(m.DEST.read_bytes(),SOURCE.read_bytes())
+        self.assertEqual(m.CONFIG.read_bytes(),config)
+        self.assertEqual(m.SERVICE.read_bytes(),unit)
+        self.assertTrue(self.active); self.assertFalse(self.enabled)
+        self.assertFalse(any(c[0]=="systemctl" and c[2] in ("start","stop","enable","disable","daemon-reload") for c in self.calls))
+
+    def test_runtime_and_autostart_independence(self):
+        self.install()
+        self.cli("--disable"); self.assertTrue(self.active); self.assertFalse(self.enabled)
+        self.cli("--stop"); self.assertFalse(self.active); self.assertFalse(self.enabled)
+        self.cli("--enable"); self.assertFalse(self.active); self.assertTrue(self.enabled)
+        self.cli("--stop"); self.assertFalse(self.active); self.assertTrue(self.enabled)
+        self.cli("--disable"); self.cli("--start")
+        self.assertTrue(self.active); self.assertFalse(self.enabled)
+        self.cli("--restart"); self.assertTrue(self.active); self.assertFalse(self.enabled)
+        self.cli("--enable"); self.cli("--stop")
+        self.assertFalse(self.active); self.assertTrue(self.enabled)
+
+    def test_params_and_defaults_preserve_service_identity(self):
+        self.install()
+        model=m.PRESETS["Qwen3.5 2B"]
+        self.cli("--set-model",model)
+        self.cli("--set-params","gpu_layers=15","threads=6","context=8192","port=8081","idle_seconds=60")
+        cfg=m.settings()
+        params=json.loads(self.cli("--get-params","--json"))
+        self.assertEqual(set(params),m.PARAMETERS)
+        self.assertEqual(params["gpu_layers"],15)
+        self.assertEqual(params["context"],8192)
+        self.cli("--reset-params")
+        new=m.settings()
+        self.assertTrue(all(new[k]==m.DEFAULT[k] for k in m.INFERENCE_PARAMETERS))
+        self.assertTrue(all(new[k]==cfg[k] for k in set(cfg)-m.INFERENCE_PARAMETERS))
+        self.assertEqual(new["model"],model)
+        self.assertTrue(self.enabled and self.active)
+        self.cli("--rollback")
+        self.assertEqual(m.settings(),cfg)
+
+    def test_params_reset_while_stopped_preserves_disabled(self):
+        self.install(); self.cli("--disable"); self.cli("--stop")
+        self.cli("--set-context","8192"); self.cli("--reset-params")
+        self.assertEqual(m.settings()["context"],m.DEFAULT["context"])
+        self.assertFalse(self.enabled or self.active)
+
+    def test_fedora_generic_dropin_allowed_but_custom_rejected(self):
+        self.install()
+        self.dropins="/usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+        self.cli("--disable"); self.assertTrue(self.active); self.assertFalse(self.enabled)
+        self.dropins+=" /home/mock/custom.conf"
+        self.cli("--stop",error="overrides")
+        self.assertTrue(self.active)
+
+    def test_automatic_comparison_skips_legacy_and_invalid_records(self):
+        self.install()
+        first=json.loads(self.cli("--test","--json"))
+        self.assertIsNone(first["comparison"])
+        verified=json.loads(m.HISTORY.read_text().strip())
+        legacy=dict(verified); legacy.pop("benchmark_protocol")
+        malformed=dict(verified); malformed["timings"]={"prompt_per_second":0}
+        with m.HISTORY.open("a") as f:
+            f.write("not json\n"+json.dumps(legacy)+"\n"+json.dumps(malformed)+"\n")
+        second=json.loads(self.cli("--test","--json"))
+        self.assertEqual(second["comparison"]["previous_timestamp"],first["timestamp"])
+        self.assertEqual(second["comparison"]["predicted_per_second_percent"],0)
+        self.cli("--set-params","threads=8")
+        self.assertIsNone(json.loads(self.cli("--test","--json"))["comparison"])
+        self.assertIsNone(json.loads(self.cli("--test","--prompt","512","--json"))["comparison"])
+
+    def test_benchmark_rejects_mismatched_server_model(self):
+        self.install(); base=self.fake_api
+        for bad_path,result in (("/props",{"model_path":"/different.gguf"}),
+                                ("/v1/models",{"data":[{"id":"different-model"}]})):
+            def api(cfg,path,data=None,timeout=10):
+                if path==bad_path: return result
+                return base(cfg,path,data,timeout)
+            with patch.object(m,"api",api):
+                self.cli("--test",error="differs|different model")
+            self.assertFalse(m.HISTORY.exists())
+
+    def test_benchmark_checks_model_file_content(self):
+        self.install()
+        p=m.model_path(m.settings()["model"])
+        contents=p.read_bytes()
+        p.write_bytes(contents[:-1]+b"Z")
+        self.cli("--test",error="SHA-256 mismatch")
+        self.assertFalse(m.HISTORY.exists())
+
+    def test_benchmark_rejects_incomplete_nonfinite_or_cached_timings(self):
+        self.install()
+        base=self.fake_api
+        for bad in ({"cache_n":2},{"prompt_per_second":float("nan")},{"predicted_n":1},{"prompt_ms":0}):
+            def api(cfg,path,data=None,timeout=10):
+                r=base(cfg,path,data,timeout)
+                if path=="/completion" and data["n_predict"]==64: r["timings"].update(bad)
+                return r
+            with patch.object(m,"api",api):
+                self.cli("--test",error="timings|cached or truncated")
+            self.assertFalse(m.HISTORY.exists())
+
+    def source_fixture(self,data,**changes):
+        commit="a"*40
+        sha=hashlib.sha1(b"blob "+str(len(data)).encode()+b"\x00"+data).hexdigest()
+        blob=dict(type="file",path="llama-manager",encoding="base64",size=len(data),
+                  sha=sha,content=base64.b64encode(data).decode())
+        blob.update(changes)
+        def get(url):
+            if url==m.REPO+"/git/ref/heads/main": return {"object":{"type":"commit","sha":commit}}
+            self.assertEqual(url,m.REPO+"/contents/llama-manager?ref="+commit)
+            return blob
+        return get
+
+    def test_self_update_exact_commit_verified_atomic_without_execution(self):
+        self.install()
+        raw=m.CONFIG.read_bytes(); unit=m.SERVICE.read_bytes(); calls=list(self.calls)
+        new=SOURCE.read_bytes().replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"',1)+b"\nraise RuntimeError('must never execute downloaded source')\n"
+        with patch.object(m,"github_source_json",self.source_fixture(new)):
+            self.cli("--self-update")
+        self.assertEqual(m.DEST.read_bytes(),new)
+        self.assertTrue(m.DEST.stat().st_mode & 0o100)
+        self.assertEqual(m.CONFIG.read_bytes(),raw); self.assertEqual(m.SERVICE.read_bytes(),unit)
+        self.assertEqual(self.calls,calls)
+        self.assertTrue(self.active and self.enabled)
+
+    def test_self_update_checksum_and_syntax_mismatch_preserve_command(self):
+        self.install(); before=m.DEST.read_bytes()
+        clean=SOURCE.read_bytes()
+        for data,changes,err in (
+            (clean,{"sha":"0"*40},"checksum"),
+            (clean,{"size":99},"checksum"),
+            (clean,{"content":"INVALID*"},"encoding"),
+            (clean+b"\n? invalid syntax",{},"syntax"),
+            (b"#!/bin/sh\n",{},"not the Linux manager"),
+        ):
+            with patch.object(m,"github_source_json",self.source_fixture(data,**changes)):
+                self.cli("--self-update",error=err)
+            self.assertEqual(m.DEST.read_bytes(),before)
+
+    def test_self_update_confirm_cancel_and_downgrade(self):
+        self.install(); before=m.DEST.read_bytes()
+        new=before.replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"',1)
+        with patch.object(m,"github_source_json",self.source_fixture(new)),patch.object(m,"confirm",return_value=False):
+            self.cli("--self-update")
+        self.assertEqual(m.DEST.read_bytes(),before)
+        old=before.replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"',1)
+        with patch.object(m,"github_source_json",self.source_fixture(old)):
+            self.cli("--self-update",error="downgrade")
+        self.assertEqual(m.DEST.read_bytes(),before)
+
+    def test_self_update_rejects_unrelated_and_symbolic_link(self):
+        self.cli("--self-update",error="not installed")
+        self.assertFalse(m.ROOT.exists())
+        m.DEST.parent.mkdir(parents=True); m.DEST.write_text("unrelated")
+        self.cli("--self-update",error="Different command")
+        target=self.root/"other"; target.write_text("preserve")
+        m.DEST.unlink(); m.DEST.symlink_to(target)
+        self.cli("--self-update",error="symbolic-link")
+        self.assertEqual(target.read_text(),"preserve")
+
+    def test_self_update_dry_run_no_network_or_files(self):
+        self.cli("--self-update","--dry-run")
+        self.assertFalse(m.ROOT.exists())
+        self.assertFalse(m.DEST.exists())
+
+    def test_legacy_update_alias(self):
+        self.install(); self.packages=m.release_catalog([release("b102")])
+        self.cli("--apply"); self.assertEqual(m.settings()["build"],"b102")
 
 if __name__=="__main__": unittest.main(verbosity=2)
