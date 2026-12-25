@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""User-level llama.cpp service manager for Linux. Standard library only."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import csv
+import ctypes.util
+import tarfile
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+UNIT = "llama-linux-manager.service"
+HOME = Path.home()
+ROOT = HOME / ".local" / "share" / "llama-linux-manager"
+SERVICE = HOME / ".config" / "systemd" / "user" / UNIT
+BUILDS = ROOT / "builds"
+DEST = HOME / ".local" / "bin" / "llama-manager"
+MODELS = ROOT / "models"
+CONFIG = ROOT / "config.json"
+PREVIOUS = ROOT / "previous.json"
+INDEX = ROOT / "models.json"
+HISTORY = ROOT / "benchmarks.jsonl"
+
+PRESETS = {
+    "Qwen3.5 4B": "unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
+    "Phi-4 Mini 3.8B": "unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M",
+    "MiniCPM5 2B": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M",
+    "Qwen3.5 2B": "unsloth/Qwen3.5-2B-GGUF:Q4_K_M",
+    "Granite 4.2 3B": "ibm-granite/granite-4.2-3b-GGUF:Q4_K_M",
+    "Qwen2.5-Coder 1.5B": "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+}
+DEFAULT = dict(schema=1, model=next(iter(PRESETS.values())), alias="local-model",
+               context=4096, gpu_layers=10, threads=4, batch=256, ubatch=128,
+               cache_k="q8_0", cache_v="q8_0", flash_attn="on", idle_seconds=-1,
+               port=8080, backend="vulkan", device="Vulkan0", gpu_uuid="", build="b0")
+PROFILES = {
+    "fast": dict(context=2048, batch=256, ubatch=128),
+    "balanced": dict(context=4096, batch=256, ubatch=128),
+    "long": dict(context=8192, batch=256, ubatch=128),
+}
+PARAMETERS = {"context", "gpu_layers", "threads", "batch", "ubatch", "cache_k",
+              "cache_v", "flash_attn", "idle_seconds", "port"}
+
+
+class Error(Exception):
+    pass
+
+
+def die(message):
+    raise Error(message)
+
+
+def message(value):
+    print(value, file=sys.stderr)
+
+
+def run(*cmd, check=True, capture=True, env=None):
+    try:
+        return subprocess.run([str(x) for x in cmd], text=True, check=check,
+                              capture_output=capture, env=env)
+    except FileNotFoundError:
+        die(f"Missing command: {cmd[0]}")
+    except subprocess.CalledProcessError as exc:
+        die(f"{cmd[0]} failed: {(exc.stderr or exc.stdout or '').strip()[:500]}")
+
+
+def read_json(path, default=None):
+    if ROOT.is_symlink(): die("Refusing symbolic-link project directory.")
+    if path.is_symlink():
+        die(f"Refusing symbolic link: {path}")
+    if not path.exists():
+        if default is not None:
+            return default
+        die(f"Missing {path.name}. Run --install first.")
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        die(f"Invalid {path.name}: {exc}")
+
+
+def atomic_bytes(path, data, mode=0o600):
+    if ROOT.is_symlink(): die("Refusing symbolic-link project directory.")
+    if path.is_symlink():
+        die(f"Refusing symbolic link: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".tmp-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def atomic_json(path, value):
+    atomic_bytes(path, (json.dumps(value, indent=2) + "\n").encode())
+
+
+def safe_model_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+", value):
+        die("Use OWNER/REPO:QUANT (e.g. unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M).")
+    owner, rest = value.split("/")
+    repo, quant = rest.split(":")
+    if any(x in (".", "..") for x in (owner, repo, quant)):
+        die("Invalid model identifier.")
+    return value
+
+
+def validate(cfg):
+    if not isinstance(cfg, dict) or set(cfg) != set(DEFAULT):
+        die("Configuration keys do not match the supported schema.")
+    if type(cfg["schema"]) is not int or cfg["schema"] != 1:
+        die("Unsupported configuration schema.")
+    safe_model_id(cfg["model"])
+    if not isinstance(cfg["alias"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", cfg["alias"]):
+        die("Invalid API alias.")
+    limits = {"context": (512,32768), "gpu_layers": (0,999), "threads": (1,64),
+              "batch": (1,2048), "ubatch": (1,2048), "idle_seconds": (-1,86400),
+              "port": (1024,65535)}
+    for k,(a,b) in limits.items():
+        if type(cfg[k]) is not int or not a <= cfg[k] <= b:
+            die(f"Invalid {k}; expected {a}..{b}.")
+    if cfg["ubatch"] > cfg["batch"]:
+        die("ubatch cannot exceed batch.")
+    if cfg["idle_seconds"] == 0:
+        die("idle_seconds must be -1 (disabled) or a positive number.")
+    for k in ("cache_k","cache_v"):
+        if cfg[k] not in ("f16","q8_0","q4_0"):
+            die(f"Invalid {k}.")
+    if cfg["flash_attn"] not in ("on","off","auto"):
+        die("flash_attn must be on, off, or auto.")
+    if cfg["cache_v"] != "f16" and cfg["flash_attn"] != "on":
+        die("Quantized V cache requires flash attention on.")
+    if not valid_backend(cfg["backend"]) or not re.fullmatch(r"b[0-9]+",cfg["build"]):
+        die("Invalid backend or build.")
+    if cfg["backend"].startswith("cuda-"):
+        if cfg["device"]!="CUDA0" or not re.fullmatch(r"GPU-[A-Fa-f0-9-]+",cfg["gpu_uuid"]):
+            die("CUDA requires a selected GPU UUID and device CUDA0.")
+    elif cfg["gpu_uuid"] or not re.fullmatch(r"Vulkan[0-9]+",cfg["device"]):
+        die("Invalid Vulkan device selection.")
+    return cfg
+
+
+def settings():
+    return validate(read_json(CONFIG))
+
+
+def guard():
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64","amd64"):
+        die("This pre-release targets x86_64 Linux with systemd user services.")
+    if os.getuid() == 0:
+        die("Run as your normal user, without sudo.")
+
+
+@contextlib.contextmanager
+def lock():
+    if ROOT.is_symlink():
+        die("Refusing symbolic-link project directory.")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    # Lock remains as a small file; closing the descriptor releases it.
+    lock_path=ROOT/".lock"
+    if lock_path.is_symlink(): die("Refusing symbolic-link lock file.")
+    with lock_path.open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Another llama-manager operation is running.")
+        yield
+
+
+def choose_model(value=None):
+    if value:
+        return safe_model_id(value)
+    if not sys.stdin.isatty():
+        die("Provide OWNER/REPO:QUANT when running without a terminal.")
+    entries = list(PRESETS.items())
+    for i,(name,identifier) in enumerate(entries,1):
+        print(f"{i}) {name}: {identifier}")
+    print(f"{len(entries)+1}) Custom Hugging Face GGUF\n0) Cancel")
+    choice = input("Select [1]: ").strip() or "1"
+    if choice == "0":
+        die("Cancelled.")
+    if choice == str(len(entries)+1):
+        return safe_model_id(input("OWNER/REPO:QUANT: ").strip())
+    if not choice.isdigit() or not 1 <= int(choice) <= len(entries):
+        die("Invalid selection.")
+    return entries[int(choice)-1][1]
+
+
+def installed_index():
+    obj = read_json(INDEX,{})
+    if not isinstance(obj,dict):
+        die("Invalid model index.")
+    return obj
+
+
+def model_path(model, index=None):
+    info = (installed_index() if index is None else index).get(model)
+    if not info or not isinstance(info,dict):
+        die("Model not downloaded: " + model)
+    sha = info.get("sha256")
+    if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
+        die("Invalid cached model metadata.")
+    p = MODELS / (sha + ".gguf")
+    if MODELS.is_symlink() or p.is_symlink() or not p.is_file() or p.stat().st_size != info.get("size"):
+        die("Cached model missing or incomplete; download it again.")
+    with p.open("rb") as f:
+        if f.read(4) != b"GGUF":
+            die("Invalid GGUF file header.")
+    return p
+
+
+def request_json(url, data=None, timeout=20):
+    body = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","User-Agent":f"llama-manager/{VERSION}"})
+    # Local inference is never routed through an HTTP proxy.
+    if urllib.parse.urlsplit(url).hostname=="127.0.0.1":
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req,timeout=timeout) as response: return json.load(response)
+    with urllib.request.urlopen(req,timeout=timeout) as response:
+        return json.load(response)
+
+
+def resolve_model(identifier):
+    repo,quant = safe_model_id(identifier).split(":")
+    info = request_json("https://huggingface.co/api/models/" + urllib.parse.quote(repo,safe="/") + "?blobs=true")
+    revision = info.get("sha","")
+    if not re.fullmatch(r"[0-9a-f]{40,64}",revision):
+        die("Hugging Face did not return a pinned revision.")
+    # Root single-file GGUF only: reject ambiguous and split/multimodal artifacts.
+    pattern = re.compile(r"(?:^|[-_.])" + re.escape(quant) + r"\.gguf$",re.I)
+    candidates = [f for f in info.get("siblings",[]) if isinstance(f.get("rfilename"),str)
+                  and "/" not in f["rfilename"] and pattern.search(f["rfilename"])
+                  and not f["rfilename"].lower().startswith("mmproj")]
+    if len(candidates)!=1:
+        die("Expected one root GGUF matching the exact quant; split or ambiguous files are not supported.")
+    file=candidates[0]; lfs=file.get("lfs") or {}
+    sha=lfs.get("sha256",""); size=lfs.get("size",file.get("size"))
+    if not re.fullmatch(r"[0-9a-f]{64}",sha) or type(size) is not int or size<=4:
+        die("Download lacks verifiable SHA-256 or size.")
+    url="https://huggingface.co/"+urllib.parse.quote(repo,safe="/")+"/resolve/"+revision+"/"+urllib.parse.quote(file["rfilename"],safe="")
+    return dict(filename=file["rfilename"],revision=revision,sha256=sha,size=size,url=url)
+
+
+def download_model(identifier):
+    identifier=safe_model_id(identifier)
+    index=installed_index()
+    if identifier in index:
+        try:
+            model_path(identifier,index)
+            message("Already downloaded: "+identifier)
+            return
+        except Error:
+            pass
+    info=resolve_model(identifier)
+    if MODELS.is_symlink():
+        die("Refusing symbolic-link model directory.")
+    MODELS.mkdir(parents=True,exist_ok=True)
+    path=MODELS/(info["sha256"]+".gguf")
+    if path.is_symlink():
+        die("Refusing symbolic-link model file.")
+    if shutil.disk_usage(MODELS).free < info["size"]+512*1024**2:
+        die("Insufficient disk space (including 512MiB safety margin).")
+    message(f"Downloading {identifier} ({info['size']/1e9:.2f} GB)")
+    with tempfile.NamedTemporaryFile(dir=MODELS,prefix=".download-",delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            digest=hashlib.sha256(); count=0
+            with urllib.request.urlopen(info["url"],timeout=60) as r:
+                while True:
+                    block=r.read(1024*1024)
+                    if not block: break
+                    count+=len(block)
+                    if count>info["size"]: die("Download exceeds advertised size.")
+                    digest.update(block); f.write(block)
+            f.flush(); os.fsync(f.fileno())
+            if count!=info["size"] or digest.hexdigest()!=info["sha256"]:
+                die("Model size/checksum mismatch.")
+            with tmp.open("rb") as head:
+                if head.read(4)!=b"GGUF": die("Download is not a GGUF model.")
+            os.replace(tmp,path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    index[identifier]={k:v for k,v in info.items() if k!="url"}
+    atomic_json(INDEX,index)
+    message("Verified SHA-256; model ready.")
+
+
+def api(cfg,path,data=None,timeout=10):
+    return request_json(f"http://127.0.0.1:{cfg['port']}"+path,data,timeout)
+
+
+def api_health(cfg):
+    try:
+        return api(cfg,"/health").get("status")=="ok"
+    except (OSError,ValueError): return False
+
+
+def ensure_idle(cfg):
+    if not loaded(): return
+    try:
+        props=api(cfg,"/props")
+        if isinstance(props,dict) and props.get("sleeping") is True: return
+    except (OSError,ValueError): pass
+    try:
+        slots=api(cfg,"/slots?fail_on_no_slot=1")
+        if not isinstance(slots,list) or not slots or any(s.get("is_processing") is not False for s in slots):
+            die("Model is busy or slot state is unknown. Wait or explicitly stop the service.")
+    except (OSError,ValueError):
+        die("Cannot confirm model is idle. Wait or explicitly stop the service.")
+
+
+def port_free(port):
+    with socket.socket() as s:
+        s.settimeout(.5)
+        return s.connect_ex(("127.0.0.1",port))!=0
+
+
+def wait_health(cfg,seconds=120):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        if loaded() and api_health(cfg):
+            try:
+                models=api(cfg,"/v1/models").get("data",[])
+                if any(x.get("id")==cfg["alias"] for x in models): return
+            except (OSError,ValueError,AttributeError): pass
+        time.sleep(2)
+    die("Service did not become healthy. See --logs.")
+
+
+def smoke_generation(cfg):
+    try:
+        result=api(cfg,"/completion",{"prompt":"Reply briefly: OK.","n_predict":4,"ignore_eos":True,"temperature":0,"cache_prompt":False},timeout=120)
+        if result.get("timings",{}).get("predicted_n",0)<1:
+            die("Model generation smoke test failed.")
+    except (ValueError,OSError,AttributeError) as exc:
+        die("Model generation smoke test failed: "+str(exc))
+
+
+def check_manager_destination():
+    if DEST.is_symlink(): die("Refusing symbolic-link manager.")
+    if DEST.exists() and b"llama.cpp service manager for Linux" not in DEST.read_bytes()[:500]:
+        die("Different command already exists at "+str(DEST))
+
+
+def copy_manager():
+    check_manager_destination()
+    source=Path(__file__).resolve()
+    atomic_bytes(DEST,source.read_bytes(),0o755)
+
+
+def confirm(prompt):
+    return input(prompt+" [y/N] ").strip().lower() in ("y","yes","e","evet")
+
+
+def model_listing():
+    index=installed_index()
+    records=[]
+    for name,identifier in PRESETS.items():
+        records.append(dict(name=name,id=identifier,downloaded=identifier in index))
+    for identifier,info in index.items():
+        if identifier not in PRESETS.values():
+            records.append(dict(name="Custom",id=identifier,downloaded=True))
+    return records
+
+
+def remove_model(identifier):
+    identifier=safe_model_id(identifier)
+    if CONFIG.exists() and settings()["model"]==identifier:
+        die("Cannot delete the active model. Select another first.")
+    if PREVIOUS.exists() and read_json(PREVIOUS)["config"]["model"]==identifier:
+        die("Model is retained for rollback. Apply another configuration first.")
+    index=installed_index()
+    path=model_path(identifier,index)
+    if not confirm(f"Remove {identifier} and its managed cache entry?"): return
+    del index[identifier]
+    # Index is committed first; shared identical files remain intact.
+    atomic_json(INDEX,index)
+    if not any(x["sha256"]==path.stem for x in index.values()):
+        path.unlink()
+    message("Model removed.")
+
+
+def test_model(prompt_n,gen_n,compare=False):
+    cfg=settings()
+    if not loaded() or not api_health(cfg): die("Service not ready. Run --start.")
+    if prompt_n+gen_n+16>cfg["context"]: die("Test input + output would exceed context.")
+    ensure_idle(cfg)
+    # Wake sleeping service first. Clear caching for the timed run.
+    api(cfg,"/completion",{"prompt":"Warmup","n_predict":1,"cache_prompt":False},timeout=120)
+    tokens=api(cfg,"/tokenize",{"content":"The quick brown fox jumps over the lazy dog. "+("Each new test line verifies local inference. "* (prompt_n+20))})["tokens"][:prompt_n]
+    if len(tokens)!=prompt_n: die("Could not construct the requested prompt length.")
+    ensure_idle(cfg)
+    response=api(cfg,"/completion",{"prompt":tokens,"n_predict":gen_n,"ignore_eos":True,"temperature":0,"cache_prompt":False},timeout=600)
+    t=response.get("timings",{})
+    names=("prompt_n","predicted_n","prompt_per_second","predicted_per_second","prompt_ms","predicted_ms")
+    if not all(isinstance(t.get(k),(int,float)) for k in names): die("Server returned no complete timings.")
+    if t.get("cache_n",0)!=0 or t["prompt_n"]!=prompt_n or t["predicted_n"]!=gen_n:
+        die("Benchmark was cached or truncated; no comparable record was saved.")
+    record=dict(timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), model=cfg["model"],
+                model_sha256=installed_index()[cfg["model"]]["sha256"],
+                config=cfg.copy(),build=result_status()["llama_cpp_version"],
+                prompt_requested=prompt_n,generated_requested=gen_n,timings=t,
+                process_rss_mib=memory_rss(),gpu_status=nvidia_metrics())
+    if HISTORY.is_symlink(): die("Refusing symbolic-link benchmark history.")
+    prior=None
+    if compare and HISTORY.exists():
+        for line in reversed(HISTORY.read_text().splitlines()):
+            try: old=json.loads(line)
+            except ValueError: continue
+            old_cfg=old.get("config",{})
+            same_settings={k:v for k,v in old_cfg.items() if k!="build"}=={k:v for k,v in record["config"].items() if k!="build"}
+            if same_settings and all(old.get(k)==record[k] for k in ("model_sha256","prompt_requested","generated_requested")):
+                prior=old; break
+    with HISTORY.open("a") as h: h.write(json.dumps(record)+"\n")
+    if compare:
+        record["comparison"]=None
+        if prior:
+            record["comparison"]={"previous_timestamp":prior["timestamp"],"previous_build":prior.get("build")}
+            for key in ("prompt_per_second","predicted_per_second"):
+                n=prior["timings"].get(key,0)
+                record["comparison"][key+"_percent"]=(t[key]/n-1)*100 if n>0 else None
+    return record
+
+
+def out(value,args):
+    if getattr(args,"json",False):
+        print(json.dumps(value,indent=2,ensure_ascii=False))
+    elif isinstance(value,list):
+        for item in value:
+            if isinstance(item,dict) and "id" in item:
+                print(f"{'[installed]' if item.get('downloaded') else '[available]'} {item['name']}: {item['id']}")
+            else: print(json.dumps(item,ensure_ascii=False))
+    elif isinstance(value,dict):
+        for key,item in value.items():
+            if isinstance(item,(dict,list)): item=json.dumps(item,ensure_ascii=False)
+            print(f"{key.replace('_',' ').capitalize():<24}: {item}")
+    else: print(value)
+
+
+
+# Upstream build availability and NVIDIA compatibility are separate checks.
+def valid_backend(value):
+    return isinstance(value,str) and (value=="vulkan" or bool(re.fullmatch(r"cuda-(12|13)\.[0-9]+",value)))
+
+
+def gpus():
+    if not shutil.which("nvidia-smi"): return []
+    r=run("nvidia-smi","--query-gpu=index,name,uuid,compute_cap,driver_version,memory.total",
+          "--format=csv,noheader,nounits",check=False)
+    if r.returncode: return []
+    found=[]
+    for row in csv.reader(r.stdout.splitlines(),skipinitialspace=True):
+        if len(row)!=6: continue
+        try:
+            idx,name,uuid,cc,driver,memory=[v.strip() for v in row]
+            cc_t=tuple(int(n) for n in cc.split("."))
+            driver_t=tuple(int(n) for n in driver.split("."))
+            if len(cc_t)!=2 or not re.fullmatch(r"GPU-[A-Fa-f0-9-]+",uuid): continue
+            found.append(dict(index=int(idx),name=name,uuid=uuid,compute_capability=cc_t,
+                              driver=driver_t,driver_version=driver,memory_mib=int(memory)))
+        except ValueError: continue
+    return found
+
+
+def cuda_eligible(gpu,version):
+    major=int(version.split(".")[0])
+    # NVIDIA minor-version compatibility: feature limitations can still apply.
+    # CUDA 13 no longer targets pre-Turing GPUs. CUDA 12 supports Maxwell onward.
+    minimum=(525,60,13) if major==12 else (580,0,0)
+    cc=(5,0) if major==12 else (7,5)
+    return major in (12,13) and tuple(gpu["compute_capability"])>=cc and tuple(gpu["driver"])>=minimum
+
+
+def verified_asset(asset,tag):
+    name=asset.get("name",""); digest=asset.get("digest","") or ""; size=asset.get("size")
+    expected=f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.tar\.gz",name) or asset.get("browser_download_url")!=expected:
+        return None
+    if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}",digest) or type(size) is not int or not 0<size<=10*1024**3:
+        return None
+    return dict(name=name,url=expected,sha256=digest[7:].lower(),size=size)
+
+
+def release_catalog(releases):
+    options={}
+    for rel in releases:
+        tag=rel.get("tag_name","")
+        if rel.get("draft") or not re.fullmatch(r"b[0-9]+",tag): continue
+        n=int(tag[1:])
+        assets={a.get("name"):a for a in rel.get("assets",[]) if isinstance(a,dict)}
+        for name,a in assets.items():
+            if not isinstance(name,str): continue
+            m=re.fullmatch(rf"llama-{tag}-bin-ubuntu-cuda-((?:12|13)\.[0-9]+)-x64\.tar\.gz",name)
+            if m:
+                key="cuda-"+m.group(1)
+                runtime=assets.get("cudart-"+name)
+                if runtime is None: continue
+                pair=[verified_asset(a,tag),verified_asset(runtime,tag)]
+            elif name==f"llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz":
+                key="vulkan"; pair=[verified_asset(a,tag)]
+            else: continue
+            if all(pair) and (key not in options or n>int(options[key]["tag"][1:])):
+                options[key]=dict(backend=key,tag=tag,assets=pair)
+    return options
+
+
+def catalog():
+    releases=request_json("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=50")
+    if not isinstance(releases,list): die("Invalid release metadata.")
+    return release_catalog(releases)
+
+
+def backend_choices(gpu_rows,packages,vulkan_ok):
+    result=[]
+    for key,record in sorted(packages.items()):
+        if key=="vulkan":
+            result.append(dict(backend=key,build=record["tag"],available=vulkan_ok,
+                               reason="Vulkan loader found; actual GPU probe required" if vulkan_ok else "Vulkan loader not found"))
+        else:
+            version=key.split("-",1)[1]
+            for gpu in gpu_rows:
+                ok=cuda_eligible(gpu,version)
+                result.append(dict(backend=key,build=record["tag"],available=ok,
+                    gpu=gpu["name"],gpu_uuid=gpu["uuid"],gpu_index=gpu["index"],vram_mib=gpu["memory_mib"],
+                    compute_capability=".".join(map(str,gpu["compute_capability"])),driver=gpu["driver_version"],
+                    reason="Candidate; runtime and GPU probe required" if ok else "GPU architecture or driver incompatible"))
+    return result
+
+
+def options():
+    cards=gpus(); packages=catalog()
+    return cards,packages,backend_choices(cards,packages,bool(ctypes.util.find_library("vulkan")))
+
+
+def choose_backend(value=None,gpu_index=None):
+    cards,packages,choices=options()
+    allowed=[o for o in choices if o["available"]]
+    if gpu_index is not None:
+        allowed=[o for o in allowed if o.get("gpu_index")==gpu_index]
+    if value:
+        if value=="cuda": candidates=[o for o in allowed if o["backend"].startswith("cuda-")]
+        else: candidates=[o for o in allowed if o["backend"]==value]
+        if gpu_index is not None:
+            candidates=[o for o in candidates if o.get("gpu_index")==gpu_index]
+        if len(candidates)==1: choice=candidates[0]
+        elif not candidates: die("Requested backend/GPU is unavailable. Run --list-backends.")
+        elif not sys.stdin.isatty(): die("Multiple compatible choices; specify exact backend and --gpu INDEX.")
+        else: allowed=candidates; choice=None
+    else:
+        if not sys.stdin.isatty():
+            die("Specify --backend cuda-X.Y or vulkan when installing without a terminal.")
+        choice=None
+    if choice is None:
+        if not allowed: die("No compatible package or driver found.")
+        for i,o in enumerate(allowed,1):
+            print(f"{i}) {o['backend']} · {o.get('gpu','Vulkan GPU')} · {o['build']} · {o['reason']}")
+        n=input("Backend [1, 0 cancels]: ").strip() or "1"
+        if not n.isdigit() or not 1<=int(n)<=len(allowed): die("Cancelled or invalid choice.")
+        choice=allowed[int(n)-1]
+    return choice,packages[choice["backend"]]
+
+
+def fetch_asset(asset,target):
+    if shutil.disk_usage(target.parent).free < asset["size"]+256*1024**2:
+        die("Insufficient space for archive.")
+    h=hashlib.sha256(); n=0
+    with urllib.request.urlopen(asset["url"],timeout=60) as r, target.open("wb") as f:
+        while True:
+            block=r.read(1024*1024)
+            if not block: break
+            h.update(block); n+=len(block)
+            if n>asset["size"]: die("Archive exceeds advertised size.")
+            f.write(block)
+    if n!=asset["size"] or h.hexdigest()!=asset["sha256"]:
+        die("Archive size/SHA-256 mismatch.")
+
+
+def extract_archive(archive,destination):
+    # Official packages contain one top-level directory. Extract only ordinary
+    # files/dirs and relative symlinks inside that directory; never use extractall.
+    seen=set()
+    with tarfile.open(archive,"r:gz") as tf:
+        entries=tf.getmembers(); roots=set(); planned=[]; total=0
+        for m in entries:
+            p=Path(m.name)
+            if p.is_absolute() or ".." in p.parts or not p.parts:
+                die("Unsafe archive path.")
+            roots.add(p.parts[0])
+            if len(p.parts)==1:
+                if not m.isdir(): die("Invalid archive layout.")
+                continue
+            rel=Path(*p.parts[1:])
+            if rel in seen: die("Duplicate archive member.")
+            seen.add(rel)
+            if not (m.isdir() or m.isfile() or m.issym()): die("Unsafe archive member type.")
+            if m.issym() and (Path(m.linkname).is_absolute() or ".." in Path(m.linkname).parts):
+                die("Unsafe archive symlink.")
+            total+=m.size
+            if total>20*1024**3: die("Archive exceeds unpacked size limit.")
+            planned.append((m,rel))
+        if len(roots)!=1: die("Expected one root archive directory.")
+        if shutil.disk_usage(destination).free < total+128*1024**2: die("Insufficient extraction space.")
+        for m,rel in sorted(planned,key=lambda x:(x[0].issym(),len(x[1].parts))):
+            target=destination/rel
+            if any((destination/Path(*rel.parts[:i])).is_symlink() for i in range(1,len(rel.parts)+1)):
+                die("Archive symlink conflict.")
+            if m.isdir():
+                target.mkdir(parents=True,exist_ok=True); continue
+            if target.exists(): die("Archive file collision.")
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if m.issym(): target.symlink_to(m.linkname)
+            else:
+                with tf.extractfile(m) as inp,target.open("xb") as outp: shutil.copyfileobj(inp,outp)
+                target.chmod((m.mode & 0o755) | 0o400)
+
+
+def build_root(backend,tag):
+    if not valid_backend(backend) or not re.fullmatch(r"b[0-9]+",tag): die("Invalid build.")
+    if BUILDS.is_symlink() or (BUILDS/backend).is_symlink(): die("Refusing symbolic-link builds directory.")
+    return BUILDS/backend/tag
+
+
+def binary(cfg):
+    root=build_root(cfg["backend"],cfg["build"])
+    p=root/"llama-server"
+    if root.is_symlink() or p.is_symlink() or not p.is_file() or not os.access(p,os.X_OK):
+        die("Managed llama-server not found.")
+    return p
+
+
+def install_build(record):
+    backend,tag=record["backend"],record["tag"]
+    target=build_root(backend,tag)
+    if target.is_symlink(): die("Refusing symbolic-link cached build.")
+    if target.exists():
+        if target.is_symlink() or (target/"manifest.json").is_symlink(): die("Unsafe build path.")
+        saved=json.loads((target/"manifest.json").read_text())
+        if saved!=record: die("Cached build metadata differs; remove or inspect it manually.")
+        return target
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent,prefix=".stage-") as tmp:
+        td=Path(tmp); extracted=td/"files"; extracted.mkdir()
+        for i,a in enumerate(record["assets"]):
+            archive=td/f"{i}.tar.gz"
+            message("Downloading "+a["name"])
+            fetch_asset(a,archive); extract_archive(archive,extracted); archive.unlink()
+        p=extracted/"llama-server"
+        if p.is_symlink() or not p.is_file() or not os.access(p,os.X_OK):
+            die("Missing executable in archives.")
+        (extracted/"manifest.json").write_text(json.dumps(record,indent=2)+"\n")
+        os.rename(extracted,target)
+    return target
+
+
+def binary_env(cfg):
+    env=os.environ.copy()
+    env["LD_LIBRARY_PATH"]=str(binary(cfg).parent)
+    if cfg["backend"].startswith("cuda-"): env["CUDA_VISIBLE_DEVICES"]=cfg["gpu_uuid"]
+    else: env.pop("CUDA_VISIBLE_DEVICES",None)
+    return env
+
+
+def probe_devices(cfg):
+    r=run(binary(cfg),"--list-devices",env=binary_env(cfg),check=False)
+    text=r.stdout+"\n"+r.stderr
+    prefix="CUDA" if cfg["backend"].startswith("cuda-") else "Vulkan"
+    devices=[]
+    for line in text.splitlines():
+        m=re.match(r"\s*("+prefix+r"\d+):\s*(.+)",line)
+        if m and not re.search(r"llvmpipe|lavapipe|software rasterizer",m.group(2),re.I) and m.group(1) not in [v["id"] for v in devices]:
+            devices.append(dict(id=m.group(1),description=m.group(2)))
+    if r.returncode or not devices: die(f"No usable {prefix} device in the selected build: {text[-800:]}")
+    return devices
+
+
+def choose_device(cfg,preferred=None):
+    devices=probe_devices(cfg)
+    if cfg["backend"].startswith("cuda-"):
+        if preferred not in (None,"CUDA0"): die("CUDA GPU is selected with --gpu INDEX, not a Vulkan device ID.")
+        preferred="CUDA0"
+    elif not preferred and len(devices)==1: preferred=devices[0]["id"]
+    if preferred:
+        if preferred not in [x["id"] for x in devices]: die("Selected device was not detected.")
+        return preferred
+    if not sys.stdin.isatty(): die("Multiple Vulkan devices. Specify --device ID.")
+    for i,d in enumerate(devices,1): print(f"{i}) {d['id']} — {d['description']}")
+    n=input("Vulkan device [1]: ").strip() or "1"
+    if not n.isdigit() or not 1<=int(n)<=len(devices): die("Invalid selection.")
+    return devices[int(n)-1]["id"]
+
+
+def select_backend(cfg,value=None,gpu_index=None,preferred=None):
+    choice,record=choose_backend(value,gpu_index)
+    install_build(record)
+    cfg.update(backend=choice["backend"],build=record["tag"],gpu_uuid=choice.get("gpu_uuid",""))
+    cfg["device"]="CUDA0" if cfg["gpu_uuid"] else "Vulkan0"
+    cfg["device"]=choose_device(cfg,preferred)
+    # Preserve GPU layer settings on a backend change; an actual model smoke test is required.
+    return validate(cfg)
+
+
+def systemctl(*args,check=True): return run("systemctl","--user",*args,check=check)
+
+
+def loaded(): return systemctl("is-active","--quiet",UNIT,check=False).returncode==0
+
+
+def enabled(): return systemctl("is-enabled","--quiet",UNIT,check=False).returncode==0
+
+
+def unit_quote(value,exec_argument=True):
+    s=str(value)
+    if any(c in s for c in "\x00\n\r"): die("Unsafe service argument.")
+    s=s.replace("\\","\\\\").replace('"','\\"').replace("%","%%")
+    if exec_argument: s=s.replace("$","$$")
+    return '"'+s+'"'
+
+
+def server_args(cfg,verify_files=True):
+    validate(cfg)
+    if verify_files:
+        server=binary(cfg); weight=model_path(cfg["model"])
+    else:
+        server=build_root(cfg["backend"],cfg["build"])/"llama-server"
+        info=installed_index().get(cfg["model"],{})
+        sha=info.get("sha256","")
+        if not re.fullmatch(r"[0-9a-f]{64}",sha): die("Missing model identity for managed unit.")
+        weight=MODELS/(sha+".gguf")
+    flags=[str(server),"-m",str(weight),"--alias",cfg["alias"],
+           "--device",cfg["device"],"-ngl",str(cfg["gpu_layers"]),"-c",str(cfg["context"]),
+           "-t",str(cfg["threads"]),"-b",str(cfg["batch"]),"-ub",str(cfg["ubatch"]),"-np","1",
+           "--flash-attn",cfg["flash_attn"],"-ctk",cfg["cache_k"],"-ctv",cfg["cache_v"],
+           "--host","127.0.0.1","--port",str(cfg["port"]),"--jinja"]
+    if cfg["idle_seconds"]!=-1:
+        if verify_files:
+            h=run(binary(cfg),"--help",env=binary_env(cfg))
+            if "--sleep-idle-seconds" not in h.stdout+h.stderr:
+                die("This build lacks idle sleep; choose --idle-timeout -1.")
+        flags += ["--sleep-idle-seconds",str(cfg["idle_seconds"])]
+    return flags
+
+
+def unit_data(cfg,verify_files=True):
+    args=server_args(cfg,verify_files)
+    env=["LD_LIBRARY_PATH="+str(build_root(cfg["backend"],cfg["build"]))]
+    if cfg["gpu_uuid"]: env.append("CUDA_VISIBLE_DEVICES="+cfg["gpu_uuid"])
+    lines=["# Managed by llama-cpp-linux-manager","[Unit]","Description=Local llama.cpp Linux Manager",
+        "After=network-online.target","[Service]","Type=simple"]
+    lines.extend("Environment="+unit_quote(x,False) for x in env)
+    lines.extend(["ExecStart="+" ".join(map(unit_quote,args)),"Restart=on-failure","RestartSec=10",
+                  "[Install]","WantedBy=default.target",""])
+    return "\n".join(lines).encode()
+
+
+def raw_unit():
+    if SERVICE.is_symlink(): die("Refusing symbolic-link systemd unit.")
+    return SERVICE.read_bytes() if SERVICE.exists() else None
+
+
+def owned(raw):
+    return bool(raw and raw.startswith(b"# Managed by llama-cpp-linux-manager\n") and
+                b"\nExecStart=" in raw)
+
+
+def check_owned(cfg=None):
+    raw=raw_unit()
+    if raw is not None:
+        if not owned(raw) or cfg is None or raw!=unit_data(cfg,False):
+            die("External or manually modified service preserved. Inspect the unit before proceeding.")
+    # Verify systemd's loaded fragment/drop-ins, not merely the on-disk file.
+    show=systemctl("show",UNIT,"-p","FragmentPath","-p","DropInPaths",check=False)
+    if show.returncode and not show.stdout.strip() and not re.search(r"not (?:be )?found",show.stderr,re.I): die("Cannot inspect systemd user unit: "+show.stderr.strip()[:300])
+    info=dict(line.split("=",1) for line in show.stdout.splitlines() if "=" in line)
+    frag=info.get("FragmentPath","")
+    if (frag and Path(frag).resolve()!=SERVICE.resolve()) or info.get("DropInPaths"):
+        die("A different systemd unit or overrides exist. Preserved unchanged.")
+    if raw is None and (frag or loaded()): die("Unmanaged service exists.")
+    return raw
+
+
+def start_service(cfg,enable=False):
+    started=not loaded()
+    if started:
+        if not port_free(cfg["port"]): die("Selected port is occupied; old services are preserved.")
+        systemctl("start",UNIT)
+    try:
+        wait_health(cfg); smoke_generation(cfg)
+        if enable: systemctl("enable",UNIT)
+    except (Error,OSError,KeyboardInterrupt):
+        if started:
+            with contextlib.suppress(Error): systemctl("stop",UNIT,check=False)
+        raise
+
+
+def apply_config(cfg,initial=False,verify_runtime=True):
+    validate(cfg)
+    oldcfg=settings() if CONFIG.exists() else None
+    raw=check_owned(oldcfg); active=loaded(); was_enabled=enabled() if raw else False
+    if active and not oldcfg: die("Service is active without managed config.")
+    if active: ensure_idle(oldcfg)
+    if verify_runtime:
+        if cfg["device"] not in [d["id"] for d in probe_devices(cfg)]: die("Configured GPU not detected.")
+    data=unit_data(cfg)
+    if (initial or active) and not active and not port_free(cfg["port"]):
+        die("Selected port is occupied; old services are preserved.")
+    if active: systemctl("stop",UNIT)
+    try:
+        if (initial or active) and not port_free(cfg["port"]): die("Selected port is occupied.")
+        atomic_bytes(SERVICE,data,0o644)
+        atomic_json(CONFIG,cfg); systemctl("daemon-reload")
+        if initial or active: start_service(cfg,enable=initial or was_enabled)
+    except (Error,OSError,KeyboardInterrupt) as err:
+        with contextlib.suppress(Error): systemctl("stop",UNIT,check=False)
+        if initial and not was_enabled:
+            with contextlib.suppress(Error): systemctl("disable",UNIT,check=False)
+        if raw: atomic_bytes(SERVICE,raw,0o644)
+        else: SERVICE.unlink(missing_ok=True)
+        if oldcfg: atomic_json(CONFIG,oldcfg)
+        else: CONFIG.unlink(missing_ok=True)
+        with contextlib.suppress(Error): systemctl("daemon-reload")
+        if raw and was_enabled:
+            with contextlib.suppress(Error): systemctl("enable",UNIT)
+        if active:
+            try: start_service(oldcfg)
+            except (Error,OSError) as exc: message("Rollback startup failed: "+str(exc))
+        die("Change failed; prior files restored: "+str(err))
+    if raw and oldcfg: atomic_json(PREVIOUS,{"config":oldcfg})
+    message("Configuration saved.")
+
+
+def nvidia_metrics():
+    if not shutil.which("nvidia-smi"): return []
+    r=run("nvidia-smi","--query-gpu=name,temperature.gpu,memory.used,memory.free,utilization.gpu",
+          "--format=csv,noheader,nounits",check=False)
+    if r.returncode: return []
+    data=[]
+    for row in csv.reader(r.stdout.splitlines(),skipinitialspace=True):
+        if len(row)==5:
+            data.append(dict(model=row[0],temperature_c=row[1],vram_used_mib=row[2],vram_free_mib=row[3],utilization_percent=row[4]))
+    return data
+
+
+def memory_rss():
+    r=systemctl("show",UNIT,"-p","MainPID","--value",check=False)
+    pid=r.stdout.strip()
+    if pid.isdigit() and int(pid)>0:
+        try:
+            contents=Path(f"/proc/{pid}/status").read_text()
+            m=re.search(r"^VmRSS:\s+(\d+)\s+kB",contents,re.M)
+            if m: return int(m.group(1))/1024
+        except OSError: pass
+    return None
+
+
+def build_version(cfg):
+    r=run(binary(cfg),"--version",env=binary_env(cfg))
+    return (r.stdout+"\n"+r.stderr).strip()
+
+
+def result_status():
+    cfg=settings(); active=loaded()
+    out=dict(manager_version=VERSION,model=cfg["model"],alias=cfg["alias"],context=cfg["context"],
+             backend=cfg["backend"],device=cfg["device"],build=cfg["build"],service_loaded=active,
+             healthy=api_health(cfg) if active else False,enabled=enabled(),api=f"http://127.0.0.1:{cfg['port']}/v1",
+             process_rss_mib=memory_rss() if active else None,llama_cpp_version=build_version(cfg))
+    if out["healthy"]:
+        try: out["sleeping"]=api(cfg,"/props").get("sleeping")
+        except (OSError,ValueError): pass
+    return out
+
+
+def upgrade(cfg):
+    packages=catalog(); record=packages.get(cfg["backend"])
+    if record is None: die("No matching verified package for selected backend.")
+    if int(record["tag"][1:])<=int(cfg["build"][1:]):
+        message("No newer matching build."); return
+    if cfg["gpu_uuid"]:
+        gpu=next((g for g in gpus() if g["uuid"]==cfg["gpu_uuid"]),None)
+        if gpu is None or not cuda_eligible(gpu,cfg["backend"].split("-",1)[1]):
+            die("Selected GPU or driver is no longer a compatible candidate.")
+    install_build(record)
+    cfg["build"]=record["tag"]
+    apply_config(cfg)
+
+
+def uninstall():
+    cfg=settings() if CONFIG.exists() else None
+    raw=check_owned(cfg)
+    check_manager_destination()
+    if ROOT.is_symlink(): die("Refusing symbolic-link project directory.")
+    print("Remove only managed files:",ROOT,SERVICE,DEST,sep="\n")
+    print("Drivers, other llama.cpp installations, system packages, and shared model caches are preserved.")
+    if not confirm("Uninstall?"): return
+    if raw:
+        systemctl("disable","--now",UNIT); SERVICE.unlink(); systemctl("daemon-reload")
+    DEST.unlink(missing_ok=True)
+    if ROOT.exists(): shutil.rmtree(ROOT)
+    message("Managed installation removed.")
+
+
+def parser():
+    p=argparse.ArgumentParser(prog="llama-manager",description="Manage local llama.cpp on x86_64 Linux.")
+    g=p.add_mutually_exclusive_group(required=True)
+    for n,h in {"install":"Install selected backend, model and systemd user service",
+               "set-model":"Select/switch a model","download-model":"Download verified GGUF",
+               "remove-model":"Remove inactive managed model with confirmation",
+               "set-backend":"Select an exact CUDA runtime or Vulkan; no argument opens menu"}.items():
+        g.add_argument("--"+n,nargs="?",const="",help=h)
+    for n,h in {
+        "uninstall":"Remove managed installation with confirmation","check":"Check matching upstream build",
+        "update":"Verify and stage new matching build; rollback on failure","test":"Benchmark actual server",
+        "status":"Model, backend, service and health","list-model":"List preset and downloaded models",
+        "list-backends":"Detect NVIDIA GPUs and show compatible available CUDA/Vulkan packages",
+        "list-devices":"Probe selected backend's actual devices","start":"Enable/start","stop":"Disable/stop",
+        "restart":"Restart idle service","logs":"Show systemd journal","doctor":"Diagnose GPU, driver and service",
+        "config":"Print validated configuration","rollback":"Restore previous config/build",
+        "enable":"Enable and start","disable":"Disable and stop","version":"Print manager version",
+        "disk-usage":"Show model storage","self-update":"Reserved until a trusted release channel exists"}.items():
+        g.add_argument("--"+n,*({"list-model":["--list-models"]}.get(n,[])),action="store_true",help=h)
+    g.add_argument("--set-context",type=int)
+    g.add_argument("--set-params",nargs="+",metavar="KEY=VALUE")
+    g.add_argument("--set-profile",choices=PROFILES)
+    g.add_argument("--idle-timeout",type=int)
+    g.add_argument("--export-config",type=Path)
+    g.add_argument("--import-config",type=Path)
+    p.add_argument("--backend",help="Install: vulkan or exact cuda-X.Y")
+    p.add_argument("--gpu",type=int,help="NVIDIA GPU index from --list-backends")
+    p.add_argument("--device",help="Vulkan device ID from actual backend probe")
+    p.add_argument("--compare",action="store_true")
+    p.add_argument("--prompt",type=int,default=1024); p.add_argument("--generate",type=int,default=64)
+    p.add_argument("--json",action="store_true"); p.add_argument("--dry-run",action="store_true")
+    return p
+
+
+def main(argv=None):
+    raw=list(sys.argv[1:] if argv is None else argv) or ["--help"]
+    a=parser().parse_args(raw)
+    if a.version: print("llama-manager "+VERSION); return 0
+    if a.dry_run:
+        out(dict(dry_run=True,command=raw,managed_root=str(ROOT),service=str(SERVICE),
+                 note="No files, downloads or services changed."),a); return 0
+    guard()
+    if a.compare and not a.test: die("--compare requires --test.")
+    if not 1<=a.prompt<=32768 or not 1<=a.generate<=4096: die("Invalid benchmark lengths.")
+    if any(v is not None for v in (a.backend,a.gpu,a.device)) and a.install is None and a.set_backend is None:
+        die("Backend/GPU/device options require --install or --set-backend.")
+    if a.list_backends:
+        cards,_,choices=options()
+        if a.json:
+            out({"nvidia_gpus":cards,"choices":choices,"note":"Compatibility candidates only; actual runtime probe and inference required."},a)
+        else:
+            print("========== GPU & BACKEND OPTIONS ==========")
+            if not cards: print("No NVIDIA GPUs detected via nvidia-smi.")
+            for gpu in cards:
+                print(f"GPU {gpu['index']}: {gpu['name']} | CC {'.'.join(map(str,gpu['compute_capability']))} | driver {gpu['driver_version']} | {gpu['memory_mib']} MiB")
+            for row in choices:
+                status="candidate" if row["available"] else "unavailable"
+                print(f"{row['backend']:<13} {row['build']:<10} {status:<12} {row.get('gpu','Vulkan')} | {row['reason']}")
+        return 0
+    if a.status: out(result_status(),a); return 0
+    if a.config: out(settings(),a); return 0
+    if a.list_model: out(model_listing(),a); return 0
+    if a.list_devices: out(probe_devices(settings()),a); return 0
+    if a.logs: run("journalctl","--user","-u",UNIT,"-n","80","--no-pager",capture=False); return 0
+    if a.doctor:
+        info=dict(platform=platform.platform(),nvidia_gpus=gpus(),vulkan_loader=ctypes.util.find_library("vulkan"),
+                  systemd_user=systemctl("show-environment",check=False).returncode==0)
+        if CONFIG.exists():
+            cfg=settings(); info.update(status=result_status(),devices=probe_devices(cfg))
+        out(info,a); return 0
+    if a.check:
+        cfg=settings(); pkg=catalog().get(cfg["backend"])
+        out(dict(installed=cfg["build"],backend=cfg["backend"],newest=pkg["tag"] if pkg else None),a); return 0
+    if a.disk_usage:
+        index=installed_index()
+        out(dict(unique_model_bytes=sum({x["sha256"]:x["size"] for x in index.values()}.values()),
+                 models=index),a); return 0
+    if a.self_update: die("Self-update disabled pending trusted release integrity mechanism.")
+    with lock():
+        if a.install is not None:
+            check_manager_destination()
+            if CONFIG.exists():
+                check_owned(settings())
+                if a.install or a.backend or a.gpu is not None or a.device: die("Use --set-model or --set-backend for existing setup.")
+                copy_manager(); return 0
+            if systemctl("show-environment",check=False).returncode: die("A working systemd user session is required.")
+            check_owned(None)
+            if SERVICE.exists() or loaded(): die("Existing service preserved.")
+            cfg=DEFAULT.copy()
+            if not port_free(cfg["port"]): die("Default port 8080 occupied; stop legacy service first.")
+            cfg["model"]=choose_model(a.install or (DEFAULT["model"] if not sys.stdin.isatty() else None))
+            select_backend(cfg,a.backend,a.gpu,a.device)
+            download_model(cfg["model"]); apply_config(cfg,initial=True); copy_manager()
+            message("Installed. Run ~/.local/bin/llama-manager --status.")
+        elif a.uninstall: uninstall()
+        elif a.download_model is not None: download_model(choose_model(a.download_model))
+        elif a.remove_model is not None: remove_model(choose_model(a.remove_model))
+        elif a.set_model is not None:
+            cfg=settings(); cfg["model"]=choose_model(a.set_model)
+            download_model(cfg["model"]); apply_config(cfg)
+        elif a.set_backend is not None:
+            cfg=settings(); select_backend(cfg,a.set_backend or a.backend,a.gpu,a.device); apply_config(cfg)
+        elif a.export_config:
+            if a.export_config.exists(): die("Destination exists.")
+            atomic_json(a.export_config,settings())
+        elif a.import_config:
+            cfg=validate(read_json(a.import_config)); binary(cfg); download_model(cfg["model"]); apply_config(cfg)
+        elif a.set_context is not None or a.set_params or a.set_profile or a.idle_timeout is not None:
+            cfg=settings()
+            if a.set_context is not None: cfg["context"]=a.set_context
+            if a.set_profile: cfg.update(PROFILES[a.set_profile])
+            if a.idle_timeout is not None: cfg["idle_seconds"]=a.idle_timeout
+            for pair in a.set_params or []:
+                k,sep,v=pair.partition("=")
+                if not sep or k not in PARAMETERS: die("Unknown setting: "+k)
+                cfg[k]=int(v) if type(DEFAULT[k]) is int else v
+            apply_config(cfg)
+        elif a.rollback:
+            cfg=validate(read_json(PREVIOUS)["config"]); binary(cfg); apply_config(cfg)
+        elif a.update: upgrade(settings())
+        elif a.start or a.enable or a.restart or a.stop or a.disable:
+            cfg=settings()
+            if not check_owned(cfg): die("Managed service missing.")
+            if a.stop or a.disable: systemctl("disable","--now",UNIT)
+            else:
+                if a.restart and loaded(): ensure_idle(cfg); systemctl("stop",UNIT)
+                start_service(cfg,enable=True)
+        elif a.test:
+            r=test_model(a.prompt,a.generate,a.compare)
+            if a.json: out(r,a)
+            else:
+                t=r["timings"]
+                print("========== LLAMA.CPP PERFORMANCE TEST ==========")
+                print("Backend:",r["config"]["backend"],"|",r["config"]["device"])
+                print("Build:",r["config"]["build"],"| Model:",r["model"])
+                print(f"Prompt: {t['prompt_n']} tokens | {t['prompt_per_second']:.2f} t/s | {t['prompt_ms']/1000:.2f} s")
+                print(f"Output: {t['predicted_n']} tokens | {t['predicted_per_second']:.2f} t/s | {t['predicted_ms']/1000:.2f} s")
+                print(f"Total inference: {(t['prompt_ms']+t['predicted_ms'])/1000:.2f} s")
+                print("Post-test server RSS MiB:",r["process_rss_mib"])
+                for card in r["gpu_status"]:
+                    print("\n--- NVIDIA GPU status after test ---")
+                    print("GPU model:        ",card["model"])
+                    print("Temperature (C):  ",card["temperature_c"])
+                    print("VRAM used (MiB):  ",card["vram_used_mib"])
+                    print("VRAM free (MiB):  ",card["vram_free_mib"])
+                    print("Utilization (%):  ",card["utilization_percent"])
+                if a.compare: out(r.get("comparison") or "No matching benchmark.",a)
+    return 0
+
+
+if __name__=="__main__":
+    try: sys.exit(main())
+    except (Error,OSError,ValueError,EOFError,KeyboardInterrupt,KeyError,tarfile.TarError) as exc:
+        message("Error: "+str(exc)); sys.exit(1)
